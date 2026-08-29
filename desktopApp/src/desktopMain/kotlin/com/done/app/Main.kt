@@ -1,0 +1,281 @@
+package com.done.app
+
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Window
+import androidx.compose.ui.window.application
+import androidx.compose.ui.window.rememberWindowState
+import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
+import com.done.app.data.*
+import com.done.app.db.AppDatabase
+import com.done.app.ui.App
+import com.done.app.viewmodel.HomeViewModel
+import kotlinx.coroutines.*
+import java.awt.Dimension
+import java.io.File
+import java.util.Properties
+
+fun main() {
+    val appDir = when {
+        System.getProperty("os.name").contains("Windows", ignoreCase = true) ->
+            File(System.getenv("APPDATA") ?: System.getProperty("user.home"), "ToDoMgr")
+        System.getProperty("os.name").contains("Mac", ignoreCase = true) ->
+            File(System.getProperty("user.home"), "Library/Application Support/ToDoMgr")
+        else ->
+            File(System.getProperty("user.home"), ".todomgr")
+    }.also { it.mkdirs() }
+
+    // ── 중복 실행 방지 (파일 락) ──────────────────────────
+    val lockFile = File(appDir, ".instance.lock")
+    val lockChannel = java.io.RandomAccessFile(lockFile, "rw").channel
+    val lock = runCatching { lockChannel.tryLock() }.getOrNull()
+    if (lock == null) {
+        // 이미 다른 인스턴스가 실행 중 → 사용자에게 알리고 종료
+        javax.swing.SwingUtilities.invokeAndWait {
+            javax.swing.JOptionPane.showMessageDialog(
+                null,
+                "ToDoMgr가 이미 실행 중입니다.",
+                "ToDoMgr",
+                javax.swing.JOptionPane.INFORMATION_MESSAGE
+            )
+        }
+        return
+    }
+    // JVM 종료 시 락 파일 정리 (정상 종료 시)
+    Runtime.getRuntime().addShutdownHook(Thread {
+        runCatching { lock.release() }
+        runCatching { lockChannel.close() }
+        runCatching { lockFile.delete() }
+    })
+    // ────────────────────────────────────────────────────
+
+    runApp(appDir)
+}
+
+private fun runApp(appDir: File) = application {
+
+    val dbFile = File(appDir, "todo.db")
+    val isNew  = !dbFile.exists()
+
+    val driver = JdbcSqliteDriver(
+        url = "jdbc:sqlite:${dbFile.absolutePath}",
+        properties = Properties().also { it["foreign_keys"] = "true" }
+    )
+    if (isNew) {
+        AppDatabase.Schema.create(driver)
+    } else {
+        // 기존 DB에 없는 컬럼 추가 (스키마 마이그레이션)
+        try {
+            driver.execute(null, "ALTER TABLE checklists ADD COLUMN repeatGroupId INTEGER", 0)
+        } catch (_: Exception) { /* 이미 존재하면 무시 */ }
+        try {
+            driver.execute(null, "ALTER TABLE tasks ADD COLUMN repeatGroupId INTEGER", 0)
+        } catch (_: Exception) { /* 이미 존재하면 무시 */ }
+        // updatedAt 컬럼 추가 (없을 때만)
+        try { driver.execute(null, "ALTER TABLE tasks ADD COLUMN updatedAt INTEGER NOT NULL DEFAULT 0", 0)
+        } catch (_: Exception) { /* 이미 존재 */ }
+        try { driver.execute(null, "ALTER TABLE checklists ADD COLUMN updatedAt INTEGER NOT NULL DEFAULT 0", 0)
+        } catch (_: Exception) { /* 이미 존재 */ }
+        // updatedAt = 0인 기존 항목을 createdAt으로 초기화 (항상 실행)
+        try { driver.execute(null, "UPDATE tasks SET updatedAt = createdAt WHERE updatedAt = 0", 0)
+        } catch (_: Exception) { }
+        try { driver.execute(null, "UPDATE checklists SET updatedAt = createdAt WHERE updatedAt = 0", 0)
+        } catch (_: Exception) { }
+        // ddays 테이블 생성
+        try { driver.execute(null, """
+            CREATE TABLE IF NOT EXISTS ddays (
+                id INTEGER PRIMARY KEY NOT NULL,
+                title TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                dday TEXT NOT NULL,
+                category TEXT,
+                isDone INTEGER NOT NULL DEFAULT 0,
+                createdAt INTEGER NOT NULL DEFAULT 0,
+                updatedAt INTEGER NOT NULL DEFAULT 0,
+                completedAt INTEGER,
+                isLocked INTEGER NOT NULL DEFAULT 0
+            )""".trimIndent(), 0)
+        } catch (_: Exception) { }
+        // completedAt 컬럼 추가
+        try { driver.execute(null, "ALTER TABLE tasks ADD COLUMN completedAt INTEGER", 0)
+        } catch (_: Exception) { }
+        try { driver.execute(null, "ALTER TABLE checklists ADD COLUMN completedAt INTEGER", 0)
+        } catch (_: Exception) { }
+        // startDate 컬럼 추가
+        try { driver.execute(null, "ALTER TABLE tasks ADD COLUMN startDate TEXT", 0)
+        } catch (_: Exception) { }
+        try { driver.execute(null, "ALTER TABLE checklists ADD COLUMN startDate TEXT", 0)
+        } catch (_: Exception) { }
+        // isLocked 컬럼 추가 (v1.3 신규)
+        try { driver.execute(null, "ALTER TABLE tasks ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)
+        } catch (_: Exception) { }
+        try { driver.execute(null, "ALTER TABLE checklists ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)
+        } catch (_: Exception) { }
+        try { driver.execute(null, "ALTER TABLE ddays ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)
+        } catch (_: Exception) { }
+        try { driver.execute(null, "ALTER TABLE memos ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)
+        } catch (_: Exception) { }
+
+        // note 컬럼 추가 (체크리스트 메모)
+        try { driver.execute(null, "ALTER TABLE checklists ADD COLUMN note TEXT NOT NULL DEFAULT ''", 0)
+        } catch (_: Exception) { }
+
+        // [v15] checklists 물리 컬럼 순서 정규화
+        // 구버전 DB는 note가 ALTER로 맨 끝에 추가되어 .sq 선언 순서(3번째)와 어긋남.
+        // 위치 기반 INSERT / SELECT * 는 인덱스로 매핑되므로 순서가 다르면 필드가 한 칸씩 밀려
+        // 저장/표시된다 (과거 note→dueDate, dueDate→category, createdAt=1, startDate=밀리초 오염의 원인).
+        try {
+            val thirdCol = driver.executeQuery(null,
+                "SELECT name FROM pragma_table_info('checklists') WHERE cid = 2",
+                { cursor ->
+                    app.cash.sqldelight.db.QueryResult.Value(
+                        if (cursor.next().value) cursor.getString(0) else null)
+                }, 0, null).value
+            if (thirdCol != null && thirdCol != "note") {
+                driver.execute(null, "PRAGMA foreign_keys=OFF", 0)
+                driver.execute(null, """
+                    CREATE TABLE checklists_new (
+                        id INTEGER PRIMARY KEY NOT NULL,
+                        title TEXT NOT NULL,
+                        note TEXT NOT NULL DEFAULT '',
+                        dueDate TEXT,
+                        category TEXT,
+                        repeat TEXT NOT NULL DEFAULT 'NONE',
+                        isDone INTEGER NOT NULL DEFAULT 0,
+                        createdAt INTEGER NOT NULL,
+                        repeatGroupId INTEGER,
+                        updatedAt INTEGER NOT NULL DEFAULT 0,
+                        completedAt INTEGER,
+                        startDate TEXT,
+                        isLocked INTEGER NOT NULL DEFAULT 0
+                    )""".trimIndent(), 0)
+                driver.execute(null, """
+                    INSERT INTO checklists_new (id, title, note, dueDate, category, repeat, isDone,
+                        createdAt, repeatGroupId, updatedAt, completedAt, startDate, isLocked)
+                    SELECT id, title, note, dueDate, category, repeat, isDone,
+                        createdAt, repeatGroupId, updatedAt, completedAt, startDate, isLocked
+                    FROM checklists""".trimIndent(), 0)
+                driver.execute(null, "DROP TABLE checklists", 0)
+                driver.execute(null, "ALTER TABLE checklists_new RENAME TO checklists", 0)
+                driver.execute(null, "PRAGMA foreign_keys=ON", 0)
+            }
+        } catch (_: Exception) { }
+
+        // memo 컬럼 추가 (하위항목 짧은 메모)
+        try { driver.execute(null, "ALTER TABLE checklist_items ADD COLUMN memo TEXT", 0)
+        } catch (_: Exception) { }
+        // attachments 테이블 생성
+        try { driver.execute(null, """
+            CREATE TABLE IF NOT EXISTS attachments (
+                id TEXT PRIMARY KEY NOT NULL,
+                ownerType TEXT NOT NULL,
+                ownerId INTEGER NOT NULL,
+                fileName TEXT NOT NULL,
+                localPath TEXT NOT NULL,
+                dropboxPath TEXT,
+                mimeType TEXT NOT NULL DEFAULT '',
+                fileSize INTEGER NOT NULL DEFAULT 0,
+                uploadState TEXT NOT NULL DEFAULT 'pending',
+                createdAt INTEGER NOT NULL
+            )""".trimIndent(), 0)
+        } catch (_: Exception) { }
+        // deleted_log 테이블 마이그레이션
+        try {
+            driver.execute(null, """
+                CREATE TABLE IF NOT EXISTS deleted_log (
+                    id INTEGER PRIMARY KEY NOT NULL,
+                    type TEXT NOT NULL,
+                    deletedAt INTEGER NOT NULL DEFAULT 0
+                )
+            """.trimIndent(), 0)
+        } catch (_: Exception) { /* 이미 존재하면 무시 */ }
+        // memos 테이블 생성
+        try { driver.execute(null, """
+            CREATE TABLE IF NOT EXISTS memos (
+                id INTEGER PRIMARY KEY NOT NULL,
+                body TEXT NOT NULL DEFAULT '',
+                category TEXT,
+                createdAt INTEGER NOT NULL,
+                updatedAt INTEGER NOT NULL,
+                isLocked INTEGER NOT NULL DEFAULT 0
+            )""".trimIndent(), 0)
+        } catch (_: Exception) { }
+    }
+
+    val db             = AppDatabase(driver)
+    val repeatSettings = DesktopRepeatSettings()
+    val taskRepo       = DesktopTaskRepository(db, repeatSettings)
+    val checklistRepo  = DesktopChecklistRepository(db, repeatSettings)
+    val ddayRepo       = DesktopDDayRepository(db)
+    val memoRepo       = DesktopMemoRepository(db)
+    val categoryRepo   = DesktopCategoryRepository(db)
+    val vm             = HomeViewModel(taskRepo, checklistRepo, ddayRepo, categoryRepo, repeatSettings, memoRepo = memoRepo)
+
+    val tokenFile      = File(appDir, "dropbox_token.txt")
+    val attachDir      = File(appDir, "attachments").also { it.mkdirs() }
+    val dropbox        = DesktopDropboxService(tokenFile)
+    val attachmentRepo = DesktopAttachmentRepository(db, attachDir)
+    val syncManager    = DesktopSyncManager(dropbox, taskRepo, checklistRepo, categoryRepo, ddayRepo, memoRepo, attachmentRepo, repeatSettings)
+
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    // B안: 이전 종료 시 업로드 실패했으면 시작 시 재시도
+    val prefs = java.util.prefs.Preferences.userRoot().node("com/done/todomgr/repeat")
+    val pendingUpload = prefs.getBoolean("pending_upload", false)
+
+    if (dropbox.initFromSavedToken()) {
+        appScope.launch {
+            syncManager.syncFromDropbox()
+            syncManager.lastDownloadTime = System.currentTimeMillis()  // 시작 시 쿨다운 초기화
+            // 이전 종료 시 업로드 미완료분 재시도
+            if (pendingUpload) {
+                syncManager.syncToDropbox()
+                prefs.putBoolean("pending_upload", false)
+            }
+        }
+    }
+
+    appScope.launch {
+        while (isActive) {
+            delay(5 * 60 * 1000L)
+            if (dropbox.isInitialized()) syncManager.syncToDropbox()
+        }
+    }
+
+    Window(
+        onCloseRequest = {
+            if (dropbox.isInitialized()) {
+                val success = runBlocking(Dispatchers.IO) {
+                    withTimeoutOrNull(5000L) {
+                        syncManager.syncToDropbox()
+                        true
+                    } ?: false  // 타임아웃 시 false
+                }
+                // 업로드 실패(타임아웃)면 플래그 저장 → 다음 시작 시 재시도
+                prefs.putBoolean("pending_upload", !success)
+            } else {
+                prefs.putBoolean("pending_upload", false)
+            }
+            appScope.cancel()
+            exitApplication()
+        },
+        title = "To Do Manager",
+        state = rememberWindowState(width = 900.dp, height = 680.dp)
+    ) {
+        val isMac = System.getProperty("os.name").contains("Mac", ignoreCase = true)
+        val minW: Int
+        val minH: Int
+        if (isMac) {
+            // macOS: Retina 배율 무관하게 논리 픽셀 기준 고정값 사용
+            minW = 700; minH = 500
+        } else {
+            // Windows: 실제 DPI 읽어서 배율 적용
+            val screenDpi = window.toolkit.screenResolution
+            val dpiScale = (screenDpi / 96f).coerceAtLeast(1f)
+            minW = (700 * dpiScale).toInt()
+            minH = (500 * dpiScale).toInt()
+        }
+        window.minimumSize = Dimension(minW, minH)
+        App(vm, categoryRepo, syncManager, repeatSettings, attachmentRepo,
+            taskRepo = taskRepo, checklistRepo = checklistRepo, ddayRepo = ddayRepo, memoRepo = memoRepo)
+    }
+}

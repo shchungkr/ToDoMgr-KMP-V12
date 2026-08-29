@@ -1,0 +1,71 @@
+CREATE TABLE IF NOT EXISTS checklists (
+    id INTEGER PRIMARY KEY NOT NULL,
+    title TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    dueDate TEXT,
+    category TEXT,
+    repeat TEXT NOT NULL DEFAULT 'NONE',
+    isDone INTEGER NOT NULL DEFAULT 0,
+    createdAt INTEGER NOT NULL,
+    repeatGroupId INTEGER,
+    updatedAt INTEGER NOT NULL DEFAULT 0,
+    completedAt INTEGER,
+    startDate TEXT,
+    isLocked INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS checklist_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    checklistId INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    isDone INTEGER NOT NULL DEFAULT 0,
+    itemOrder INTEGER NOT NULL DEFAULT 0,
+    memo TEXT,
+    FOREIGN KEY (checklistId) REFERENCES checklists(id) ON DELETE CASCADE
+);
+
+selectAllChecklists:
+SELECT * FROM checklists ORDER BY CASE WHEN dueDate IS NULL THEN 1 ELSE 0 END, dueDate ASC, createdAt DESC;
+
+selectChecklistById:
+SELECT * FROM checklists WHERE id=?;
+
+selectByGroupId:
+SELECT * FROM checklists WHERE repeatGroupId=? AND id!=?;
+
+insertChecklist:
+INSERT OR REPLACE INTO checklists (id, title, note, dueDate, category, repeat, isDone, createdAt, repeatGroupId, updatedAt, completedAt, startDate, isLocked)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?);
+
+updateChecklist:
+UPDATE checklists SET title=?, note=?, dueDate=?, category=?, repeat=?, isDone=?, repeatGroupId=?, updatedAt=?, completedAt=?, startDate=?, isLocked=? WHERE id=?;
+
+deleteChecklist:
+DELETE FROM checklists WHERE id=?;
+
+selectAllItems:
+SELECT * FROM checklist_items ORDER BY checklistId, itemOrder ASC;
+
+selectItems:
+SELECT * FROM checklist_items WHERE checklistId=? ORDER BY itemOrder ASC;
+
+selectItemById:
+SELECT * FROM checklist_items WHERE id=?;
+
+insertItem:
+INSERT INTO checklist_items (checklistId, title, isDone, itemOrder, memo) VALUES (?,?,?,?,?);
+
+updateItem:
+UPDATE checklist_items SET title=?, isDone=?, memo=? WHERE id=?;
+
+deleteItem:
+DELETE FROM checklist_items WHERE id=?;
+
+deleteAllItems:
+DELETE FROM checklist_items WHERE checklistId=?;
+
+deleteChecklistById:
+DELETE FROM checklists WHERE id = ?;
+
+clearCategory:
+UPDATE checklists SET category = NULL WHERE category = ?;

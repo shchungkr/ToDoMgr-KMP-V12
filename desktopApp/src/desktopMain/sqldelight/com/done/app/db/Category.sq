@@ -1,0 +1,14 @@
+CREATE TABLE IF NOT EXISTS categories (
+    name TEXT PRIMARY KEY NOT NULL,
+    createdAt INTEGER NOT NULL
+);
+
+selectAll:
+SELECT * FROM categories ORDER BY name ASC;
+
+insert:
+INSERT OR IGNORE INTO categories (name, createdAt)
+VALUES (?,?);
+
+delete:
+DELETE FROM categories WHERE name=?;
