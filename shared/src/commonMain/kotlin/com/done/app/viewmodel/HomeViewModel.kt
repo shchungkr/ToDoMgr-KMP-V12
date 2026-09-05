@@ -1,0 +1,745 @@
+package com.done.app.viewmodel
+
+import com.done.app.model.*
+import com.done.app.repository.CategoryRepository
+import com.done.app.repository.ChecklistRepository
+import com.done.app.repository.DDayRepository
+import com.done.app.repository.MemoRepository
+import com.done.app.repository.TaskRepository
+import com.done.app.util.DateUtil
+import com.done.app.util.RepeatSettingsStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.time.format.TextStyle
+import java.time.temporal.TemporalAdjusters
+import java.util.Locale
+
+enum class HomeTab { ALL, DONE, UNDONE }
+enum class SortOrder { BY_TYPE, BY_TYPE_ASC, ASC, DESC, BY_CATEGORY, BY_TITLE, BY_DONE_DATE, BY_START_DATE }
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class HomeViewModel(
+    private val taskRepo: TaskRepository,
+    private val checklistRepo: ChecklistRepository,
+    private val ddayRepo: DDayRepository,
+    private val categoryRepo: CategoryRepository,
+    private val repeatSettings: RepeatSettingsStore? = null,
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main),
+    private val memoRepo: MemoRepository? = null
+) {
+    private val _tab         = MutableStateFlow(HomeTab.ALL)
+    private val _category    = MutableStateFlow<String?>(null)
+    private val _sortOrder   = MutableStateFlow(SortOrder.BY_TYPE)
+    private val _expandedId  = MutableStateFlow<Long?>(null)
+    private val _selected    = MutableStateFlow<Set<String>>(emptySet())
+    private val _filterDate  = MutableStateFlow<String?>(null)
+    private val _isTodayMenu = MutableStateFlow(true)
+    private val _viewRange   = MutableStateFlow("prev_next")
+    private val _isMemoMenu         = MutableStateFlow(false)
+    private val _isCategoryUnassigned = MutableStateFlow(false)
+
+    val currentTab:       StateFlow<HomeTab>     = _tab
+    val selectedCategory: StateFlow<String?>     = _category
+    val sortOrder:        StateFlow<SortOrder>   = _sortOrder
+    val expandedId:       StateFlow<Long?>       = _expandedId
+    val selected:         StateFlow<Set<String>> = _selected
+    val filterDate:       StateFlow<String?>     = _filterDate
+    val isTodayMenu:      StateFlow<Boolean>     = _isTodayMenu
+    val viewRange:        StateFlow<String>      = _viewRange
+    val isMemoMenu:       StateFlow<Boolean>     = _isMemoMenu
+    val isCategoryUnassigned: StateFlow<Boolean> = _isCategoryUnassigned
+
+    // 메모 StateFlow
+    val memos: StateFlow<List<MemoModel>> = memoRepo?.getAllFlow()
+        ?.stateIn(scope, SharingStarted.Eagerly, emptyList())
+        ?: MutableStateFlow(emptyList())
+
+    fun activateMemoMenu() {
+        _isMemoMenu.value = true; _isTodayMenu.value = false
+        _isCategoryUnassigned.value = false; _category.value = null; _filterDate.value = null
+        _tab.value = HomeTab.ALL
+        resetHideCompleted()
+    }
+    fun deactivateMemoMenu() { _isMemoMenu.value = false }
+
+    fun activateCategoryUnassigned() {
+        _isCategoryUnassigned.value = true; _isTodayMenu.value = false
+        _isMemoMenu.value = false; _category.value = null; _filterDate.value = null
+        _tab.value = HomeTab.ALL
+        resetHideCompleted()
+    }
+    fun deactivateCategoryUnassigned() { _isCategoryUnassigned.value = false }
+
+    fun setCategory(c: String?)     {
+        _category.value = c
+        if (c != null) resetHideCompleted()  // 카테고리 전환 시 리셋
+    }
+    fun setTab(t: HomeTab)          { _tab.value = t; _selected.value = emptySet(); resetHideCompleted() }
+
+    fun filteredMemos(searchQ: String = ""): List<MemoModel> {
+        val all = memos.value
+        val cat = _category.value
+        val unassigned = _isCategoryUnassigned.value
+        val list = when {
+            unassigned -> all.filter { it.category == null }
+            cat != null -> all.filter { it.category == cat }
+            else -> all
+        }
+        val filtered = if (searchQ.isBlank()) list
+            else list.filter { it.body.lowercase().contains(searchQ.lowercase()) }
+        // 메모 정렬: 수정일↓(기본), 카테고리, 제목
+        return when (_sortOrder.value) {
+            SortOrder.BY_CATEGORY  -> filtered.sortedBy { it.category ?: "\uFFFF" }
+            SortOrder.BY_TITLE     -> filtered.sortedBy { it.body.lowercase() }
+            else                   -> filtered.sortedByDescending { it.updatedAt }  // BY_DONE_DATE = 수정일↓
+        }
+    }
+
+    fun insertMemo(body: String, category: String?, id: Long = System.currentTimeMillis()) = scope.launch {
+        memoRepo?.insert(MemoModel(id = id, body = body, category = category,
+            createdAt = id, updatedAt = id))
+    }
+    fun updateMemo(memo: MemoModel, body: String, category: String?) = scope.launch {
+        memoRepo?.update(memo.copy(body = body, category = category))
+    }
+    fun deleteMemo(id: Long) = scope.launch { memoRepo?.deleteById(id) }
+
+    // 첨부파일 저장 완료 후 클립 아이콘 즉시 갱신용 tick
+    private val _attachmentTick = MutableStateFlow(0L)
+    val attachmentTick: StateFlow<Long> = _attachmentTick
+    fun notifyAttachmentChanged() { _attachmentTick.value = System.currentTimeMillis() }
+
+    fun copyMemo(memo: MemoModel) = scope.launch {
+        val now = System.currentTimeMillis()
+        memoRepo?.insert(memo.copy(id = now, createdAt = now, updatedAt = now))
+    }
+
+    val categories: StateFlow<List<String>> = categoryRepo.getAllFlow()
+        .map { it.map { c -> c.name } }
+        .stateIn(scope, SharingStarted.Lazily, emptyList())
+
+    val tasks: StateFlow<List<TaskModel>> = _tab.flatMapLatest { tab ->
+        taskRepo.getAllFlow().map { list ->
+            when (tab) {
+                HomeTab.ALL    -> list
+                HomeTab.DONE   -> list.filter { it.isDone }
+                HomeTab.UNDONE -> list.filter { !it.isDone }
+            }
+        }
+    }.stateIn(scope, SharingStarted.Lazily, emptyList())
+
+    // 탭 필터 없는 전체 데이터 (미지정/카테고리별 카운트용)
+    val rawTasks: StateFlow<List<TaskModel>> = taskRepo.getAllFlow()
+        .stateIn(scope, SharingStarted.Lazily, emptyList())
+    val rawChecklists: StateFlow<List<ChecklistModel>> = checklistRepo.getAllFlow()
+        .stateIn(scope, SharingStarted.Lazily, emptyList())
+    val rawDdays: StateFlow<List<DDayModel>> = ddayRepo.getAllFlow()
+        .stateIn(scope, SharingStarted.Lazily, emptyList())
+
+    val ddays: StateFlow<List<DDayModel>> = _tab.flatMapLatest { tab ->
+        ddayRepo.getAllFlow().map { list ->
+            val today = java.time.LocalDate.now()
+                .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd"))
+            when (tab) {
+                HomeTab.ALL    -> list
+                HomeTab.DONE   -> list.filter { it.dday < today }   // D-0 포함 오늘 이후는 미완료
+                HomeTab.UNDONE -> list.filter { it.dday >= today }  // D-0 포함 오늘 이후 = 미완료
+            }
+        }
+    }.stateIn(scope, SharingStarted.Lazily, emptyList())
+
+    val checklists: StateFlow<List<ChecklistModel>> = _tab.flatMapLatest { tab ->
+        checklistRepo.getAllFlow().map { list ->
+            when (tab) {
+                HomeTab.ALL    -> list
+                HomeTab.DONE   -> list.filter { it.isDone }
+                HomeTab.UNDONE -> list.filter { !it.isDone }
+            }
+        }
+    }.stateIn(scope, SharingStarted.Lazily, emptyList())
+
+    val expandedItems: StateFlow<List<ChecklistItemModel>> = _expandedId.flatMapLatest { id ->
+        if (id == null) flowOf(emptyList()) else checklistRepo.getItemsFlow(id)
+    }.stateIn(scope, SharingStarted.Lazily, emptyList())
+
+    // 체크리스트별 항목 수 캐시 (expand 없이도 표시)
+    private val _itemCounts = MutableStateFlow<Map<Long, Pair<Int,Int>>>(emptyMap())
+    val itemCounts: StateFlow<Map<Long, Pair<Int,Int>>> = _itemCounts
+
+    init {
+        // checklists 또는 하위항목 변경 시 즉시 갱신 (체크해도 바로 반영)
+        scope.launch {
+            combine(
+                checklists,
+                checklistRepo.getAllItemsFlow()
+            ) { cls, allItems ->
+                val grouped = allItems.groupBy { it.checklistId }
+                cls.associate { cl ->
+                    val items = grouped[cl.id] ?: emptyList()
+                    cl.id to Pair(items.count { it.isDone }, items.size)
+                }
+            }.collectLatest { map ->
+                _itemCounts.value = map
+            }
+        }
+    }
+
+    fun setViewRange(r: String)     { _viewRange.value = r }
+
+    // isTodayMenu를 filterDate보다 먼저 설정해서 배너 깜빡임 방지
+    fun setTodayMenu(v: Boolean)    { _isTodayMenu.value = v }
+    fun setFilterDate(d: String?)   { _filterDate.value = d }
+    fun clearFilterDate()           { _filterDate.value = null }
+
+    fun activateTodayMenu() {
+        _isMemoMenu.value = false; _isCategoryUnassigned.value = false
+        _isTodayMenu.value = true
+        _filterDate.value = DateUtil.today()
+        _category.value = null
+        _tab.value = HomeTab.ALL
+        resetHideCompleted()
+    }
+    fun deactivateTodayMenu() {
+        _isTodayMenu.value = false
+        _isMemoMenu.value = false; _isCategoryUnassigned.value = false
+        _filterDate.value = null
+        resetHideCompleted()
+    }
+
+    fun toggleSort() {
+        if (_isMemoMenu.value) {
+            // 메모 전용: 수정일↓ → 카테고리 → 제목 → 수정일↓
+            _sortOrder.value = when (_sortOrder.value) {
+                SortOrder.BY_DONE_DATE -> SortOrder.BY_CATEGORY
+                SortOrder.BY_CATEGORY  -> SortOrder.BY_TITLE
+                else                   -> SortOrder.BY_DONE_DATE
+            }
+            return
+        }
+        _sortOrder.value = when (_sortOrder.value) {
+            SortOrder.BY_TYPE       -> SortOrder.BY_TYPE_ASC
+            SortOrder.BY_TYPE_ASC   -> SortOrder.DESC
+            SortOrder.DESC          -> SortOrder.ASC
+            SortOrder.ASC           -> SortOrder.BY_START_DATE
+            SortOrder.BY_START_DATE -> SortOrder.BY_DONE_DATE
+            SortOrder.BY_DONE_DATE  -> SortOrder.BY_CATEGORY
+            SortOrder.BY_CATEGORY   -> SortOrder.BY_TITLE
+            SortOrder.BY_TITLE      -> SortOrder.BY_TYPE
+        }
+    }
+
+    fun setSortOrder(s: SortOrder) { _sortOrder.value = s }
+    fun toggleExpand(id: Long) { _expandedId.value = if (_expandedId.value == id) null else id }
+    fun collapseAll() { _expandedId.value = null }
+
+    // ── 검색
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery
+    fun setSearchQuery(q: String) { _searchQuery.value = q }
+    fun clearSearch() { _searchQuery.value = "" }
+
+    fun taskKey(id: Long) = "T:$id"
+    fun clKey(id: Long)   = "C:$id"
+    fun memoKey(id: Long) = "M:$id"
+    fun toggleSelectTask(id: Long) = toggleKey(taskKey(id))
+    fun toggleSelectCl(id: Long)   = toggleKey(clKey(id))
+    fun toggleSelectMemo(id: Long) = toggleKey(memoKey(id))
+    private fun toggleKey(key: String) {
+        _selected.value = _selected.value.toMutableSet().apply {
+            if (contains(key)) remove(key) else add(key)
+        }
+    }
+    fun isTaskSelected(id: Long) = _selected.value.contains(taskKey(id))
+    fun isClSelected(id: Long)   = _selected.value.contains(clKey(id))
+    fun clearSelection() { _selected.value = emptySet() }
+    fun hasSelection()   = _selected.value.isNotEmpty()
+
+    // 기본보기 범위 필터 (전월-익월: 전달 1일 ~ 다음달 말일)
+    private fun inViewRange(date: String?): Boolean {
+        if (_viewRange.value == "all") return true
+        if (date.isNullOrBlank()) return true
+        val fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd")
+        val d = runCatching { LocalDate.parse(date, fmt) }.getOrNull() ?: return true
+        val now  = LocalDate.now()
+        val from = now.withDayOfMonth(1).minusMonths(1)              // 전달 1일
+        val to   = now.withDayOfMonth(1).plusMonths(2).minusDays(1)  // 다음달 말일
+        return !d.isBefore(from) && !d.isAfter(to)
+    }
+
+    fun filteredDDays(all: List<DDayModel>): List<DDayModel> {
+        // D-Day는 viewRange 예외 (날짜와 무관하게 전체 표시)
+        // 탭 필터는 ddays Flow에서 이미 적용됨
+        var list = all
+        val date = _filterDate.value
+        if (date != null && !_isTodayMenu.value) list = list.filter { it.dday == date }
+        val cat = _category.value
+        if (cat != null) list = list.filter { it.category == cat }
+        return list
+    }
+
+    // D-Day 오늘 섹션 (오늘 이후 미완료 전부, 마감일순)
+    fun todayDDays(all: List<DDayModel>): List<DDayModel> {
+        val today = DateUtil.today()
+        val cat = _category.value
+        // D-Day날이 오늘이거나 아직 안 지난(미래) 것 전부 오늘 섹션에 표시
+        return all.filter { it.dday >= today && (cat == null || it.category == cat) }
+            .sortedBy { it.dday }
+    }
+
+    fun thisWeekDDays(all: List<DDayModel>): List<DDayModel> {
+        val (start, end) = thisWeekRange()
+        val cat = _category.value
+        return all.filter { it.dday > start && it.dday <= end && (cat == null || it.category == cat) }
+            .sortedBy { it.dday }
+    }
+
+    fun nextWeekDDays(all: List<DDayModel>): List<DDayModel> {
+        val (start, end) = nextWeekRange()
+        val cat = _category.value
+        return all.filter { it.dday > start && it.dday <= end && (cat == null || it.category == cat) }
+            .sortedBy { it.dday }
+    }
+
+    fun next3WeeksDDays(all: List<DDayModel>): List<DDayModel> {
+        val (start, end) = next3WeeksRange()
+        val cat = _category.value
+        return all.filter { it.dday > start && it.dday <= end && (cat == null || it.category == cat) }
+            .sortedBy { it.dday }
+    }
+
+    fun toggleSelectDDay(id: Long) {
+        _selected.value = _selected.value.toMutableSet().apply {
+            val key = "dday:$id"
+            if (!add(key)) remove(key)
+        }
+    }
+    fun ddayKey(id: Long) = "dday:$id"
+
+    fun filteredTasks(all: List<TaskModel>): List<TaskModel> {
+        val date = _filterDate.value
+        var list = if (date != null && !_isTodayMenu.value) all
+                   else all.filter { inViewRange(it.dueDate) }
+        if (date != null && !_isTodayMenu.value) list = list.filter {
+            it.dueDate == date || it.startDate == date
+        }
+        val cat = _category.value ?: return list
+        return list.filter { it.category == cat }
+    }
+    fun filteredChecklists(all: List<ChecklistModel>): List<ChecklistModel> {
+        val date = _filterDate.value
+        var list = if (date != null && !_isTodayMenu.value) all
+                   else all.filter { inViewRange(it.dueDate) }
+        if (date != null && !_isTodayMenu.value) list = list.filter {
+            it.dueDate == date || it.startDate == date
+        }
+        val cat = _category.value ?: return list
+        return list.filter { it.category == cat }
+    }
+
+    // ── 오늘 섹션: startDate~dueDate 범위에 오늘 포함, 또는 dueDate == 오늘
+    fun todayTasks(all: List<TaskModel>): List<TaskModel> {
+        val today = DateUtil.today(); val cat = _category.value
+        return all.filter { t ->
+            val inRange = if (!t.startDate.isNullOrBlank() && !t.dueDate.isNullOrBlank())
+                today >= t.startDate!! && today <= t.dueDate!!
+            else t.dueDate == today
+            inRange && (cat == null || t.category == cat) &&
+                !isEarlyCompletedHidden(t.isDone, t.startDate, t.completedAt)
+        }
+    }
+    fun todayChecklists(all: List<ChecklistModel>): List<ChecklistModel> {
+        val today = DateUtil.today(); val cat = _category.value
+        return all.filter { cl ->
+            val inRange = if (!cl.startDate.isNullOrBlank() && !cl.dueDate.isNullOrBlank())
+                today >= cl.startDate!! && today <= cl.dueDate!!
+            else cl.dueDate == today
+            inRange && (cat == null || cl.category == cat) &&
+                !isEarlyCompletedHidden(cl.isDone, cl.startDate, cl.completedAt)
+        }
+    }
+
+    // ── 금주 섹션: startDate 있으면 startDate 기준, 없으면 dueDate 기준
+    // 조기완료 숨김: 시작일 없고 마감일만 있는 항목 중 완료됐고 완료일이 오늘이 아닌 것 → 금주/차주/이후3주에서 제외
+    private fun isEarlyCompletedHidden(isDone: Boolean, startDate: String?, completedAt: Long?): Boolean {
+        if (!isDone || startDate != null) return false
+        if (completedAt == null) return true
+        val fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd")
+        val completedDay = java.time.Instant.ofEpochMilli(completedAt)
+            .atZone(java.time.ZoneId.systemDefault()).toLocalDate().format(fmt)
+        return completedDay != LocalDate.now().format(fmt)
+    }
+
+    fun thisWeekTasks(all: List<TaskModel>): List<TaskModel> {
+        val (start, end) = thisWeekRange(); val cat = _category.value
+        return all.filter { t ->
+            val inRange = if (!t.startDate.isNullOrBlank() && !t.dueDate.isNullOrBlank())
+                t.startDate!! > start && t.startDate!! <= end
+            else !t.dueDate.isNullOrBlank() && t.dueDate!! > start && t.dueDate!! <= end
+            inRange && (cat == null || t.category == cat) && !isEarlyCompletedHidden(t.isDone, t.startDate, t.completedAt)
+        }
+    }
+    fun thisWeekChecklists(all: List<ChecklistModel>): List<ChecklistModel> {
+        val (start, end) = thisWeekRange(); val cat = _category.value
+        return all.filter { cl ->
+            val inRange = if (!cl.startDate.isNullOrBlank() && !cl.dueDate.isNullOrBlank())
+                cl.startDate!! > start && cl.startDate!! <= end
+            else !cl.dueDate.isNullOrBlank() && cl.dueDate!! > start && cl.dueDate!! <= end
+            inRange && (cat == null || cl.category == cat) && !isEarlyCompletedHidden(cl.isDone, cl.startDate, cl.completedAt)
+        }
+    }
+
+    private fun thisWeekRange(): Pair<String, String> {
+        val fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd")
+        val today = LocalDate.now()
+        val sunday = if (today.dayOfWeek == DayOfWeek.SUNDAY) today
+                     else today.with(TemporalAdjusters.next(DayOfWeek.SUNDAY))
+        return Pair(today.format(fmt), sunday.format(fmt))
+    }
+
+    // ── 차주 섹션
+    fun nextWeekTasks(all: List<TaskModel>): List<TaskModel> {
+        val (start, end) = nextWeekRange(); val cat = _category.value
+        return all.filter { t ->
+            val inRange = if (!t.startDate.isNullOrBlank() && !t.dueDate.isNullOrBlank())
+                t.startDate!! > start && t.startDate!! <= end
+            else !t.dueDate.isNullOrBlank() && t.dueDate!! > start && t.dueDate!! <= end
+            inRange && (cat == null || t.category == cat) && !isEarlyCompletedHidden(t.isDone, t.startDate, t.completedAt)
+        }
+    }
+    fun nextWeekChecklists(all: List<ChecklistModel>): List<ChecklistModel> {
+        val (start, end) = nextWeekRange(); val cat = _category.value
+        return all.filter { cl ->
+            val inRange = if (!cl.startDate.isNullOrBlank() && !cl.dueDate.isNullOrBlank())
+                cl.startDate!! > start && cl.startDate!! <= end
+            else !cl.dueDate.isNullOrBlank() && cl.dueDate!! > start && cl.dueDate!! <= end
+            inRange && (cat == null || cl.category == cat) && !isEarlyCompletedHidden(cl.isDone, cl.startDate, cl.completedAt)
+        }
+    }
+    private fun nextWeekRange(): Pair<String, String> {
+        val fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd")
+        val today = LocalDate.now()
+        val thisSunday = if (today.dayOfWeek == DayOfWeek.SUNDAY) today
+                         else today.with(TemporalAdjusters.next(DayOfWeek.SUNDAY))
+        return Pair(thisSunday.format(fmt), thisSunday.plusWeeks(1).format(fmt))
+    }
+
+    // ── 이후 3주간 섹션
+    fun next3WeeksTasks(all: List<TaskModel>): List<TaskModel> {
+        val (start, end) = next3WeeksRange(); val cat = _category.value
+        return all.filter { t ->
+            val inRange = if (!t.startDate.isNullOrBlank() && !t.dueDate.isNullOrBlank())
+                t.startDate!! > start && t.startDate!! <= end
+            else !t.dueDate.isNullOrBlank() && t.dueDate!! > start && t.dueDate!! <= end
+            inRange && (cat == null || t.category == cat) && !isEarlyCompletedHidden(t.isDone, t.startDate, t.completedAt)
+        }
+    }
+    fun next3WeeksChecklists(all: List<ChecklistModel>): List<ChecklistModel> {
+        val (start, end) = next3WeeksRange(); val cat = _category.value
+        return all.filter { cl ->
+            val inRange = if (!cl.startDate.isNullOrBlank() && !cl.dueDate.isNullOrBlank())
+                cl.startDate!! > start && cl.startDate!! <= end
+            else !cl.dueDate.isNullOrBlank() && cl.dueDate!! > start && cl.dueDate!! <= end
+            inRange && (cat == null || cl.category == cat) && !isEarlyCompletedHidden(cl.isDone, cl.startDate, cl.completedAt)
+        }
+    }
+    private fun next3WeeksRange(): Pair<String, String> {
+        val fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd")
+        val today = LocalDate.now()
+        val thisSunday = if (today.dayOfWeek == DayOfWeek.SUNDAY) today
+                         else today.with(TemporalAdjusters.next(DayOfWeek.SUNDAY))
+        return Pair(thisSunday.plusWeeks(1).format(fmt), thisSunday.plusWeeks(4).format(fmt))
+    }
+
+    // ── 최근 1주간 지연: 마감일이 (오늘-7일) ~ (오늘-1일) 사이이고 미완료
+    fun overdueTasks(all: List<TaskModel>): List<TaskModel> {
+        val fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd")
+        val today = LocalDate.now()
+        val from = today.minusDays(7).format(fmt)
+        val yesterday = today.minusDays(1).format(fmt)
+        val cat = _category.value
+        return all.filter { t ->
+            !t.isDone && !t.dueDate.isNullOrBlank() &&
+                t.dueDate!! >= from && t.dueDate!! <= yesterday &&
+                (cat == null || t.category == cat)
+        }
+    }
+    fun overdueChecklists(all: List<ChecklistModel>): List<ChecklistModel> {
+        val fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd")
+        val today = LocalDate.now()
+        val from = today.minusDays(7).format(fmt)
+        val yesterday = today.minusDays(1).format(fmt)
+        val cat = _category.value
+        return all.filter { cl ->
+            !cl.isDone && !cl.dueDate.isNullOrBlank() &&
+                cl.dueDate!! >= from && cl.dueDate!! <= yesterday &&
+                (cat == null || cl.category == cat)
+        }
+    }
+    fun overdueSectionTitle(): String = "최근 1주간 지연"
+
+    // ── 완료숨김 (오늘/전체/카테고리 공통, 로컬 저장)
+    private val _hideCompleted = MutableStateFlow(
+        repeatSettings?.getHideCompleted() ?: false
+    )
+    val hideCompleted: StateFlow<Boolean> = _hideCompleted
+    val hideCompletedToday: StateFlow<Boolean> = _hideCompleted
+    val hideCompletedGlobal: StateFlow<Boolean> = _hideCompleted
+    fun toggleHideCompleted() {
+        _hideCompleted.value = !_hideCompleted.value
+        repeatSettings?.setHideCompleted(_hideCompleted.value)
+    }
+    fun toggleHideCompletedToday() = toggleHideCompleted()
+    fun toggleHideCompletedGlobal() = toggleHideCompleted()
+    private fun resetHideCompleted() { /* 메뉴 전환 시 리셋 안 함 */ }
+
+    // 섹션 헤더 제목
+    fun todaySectionTitle(): String {
+        val d = LocalDate.now()
+        val dow = d.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.KOREAN)
+        return "오늘  ${d.format(DateTimeFormatter.ofPattern("yy/MM/dd"))}($dow)"
+    }
+    fun thisWeekSectionTitle(): String {
+        val today = LocalDate.now()
+        val sunday = if (today.dayOfWeek == DayOfWeek.SUNDAY) today
+                     else today.with(TemporalAdjusters.next(DayOfWeek.SUNDAY))
+        val dow = sunday.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.KOREAN)
+        return "금주  ~${sunday.format(DateTimeFormatter.ofPattern("yy/MM/dd"))}($dow)"
+    }
+
+    fun nextWeekSectionTitle(): String {
+        val today = LocalDate.now()
+        val thisSunday = if (today.dayOfWeek == DayOfWeek.SUNDAY) today
+                         else today.with(TemporalAdjusters.next(DayOfWeek.SUNDAY))
+        val nextSunday = thisSunday.plusWeeks(1)
+        val dow = nextSunday.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.KOREAN)
+        return "차주  ~${nextSunday.format(DateTimeFormatter.ofPattern("yy/MM/dd"))}($dow)"
+    }
+    fun next3WeeksSectionTitle(): String {
+        val today = LocalDate.now()
+        val thisSunday = if (today.dayOfWeek == DayOfWeek.SUNDAY) today
+                         else today.with(TemporalAdjusters.next(DayOfWeek.SUNDAY))
+        val endSunday = thisSunday.plusWeeks(4)
+        val dow = endSunday.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.KOREAN)
+        return "이후 3주간  ~${endSunday.format(DateTimeFormatter.ofPattern("yy/MM/dd"))}($dow)"
+    }
+
+    // 오늘 메뉴 카운트 (금주 마감 전체)
+    fun todayMenuCount(allTasks: List<TaskModel>, allCls: List<ChecklistModel>, allDDays: List<com.done.app.model.DDayModel> = emptyList()): Pair<Int,Int> {
+        val t  = todayTasks(allTasks) + thisWeekTasks(allTasks) + nextWeekTasks(allTasks) + next3WeeksTasks(allTasks)
+        val c  = todayChecklists(allCls) + thisWeekChecklists(allCls) + nextWeekChecklists(allCls) + next3WeeksChecklists(allCls)
+        val dd = todayDDays(allDDays)
+        val total = t.size + c.size + dd.size
+        val done  = t.count { it.isDone } + c.count { it.isDone } + dd.count { it.isDone }
+        return Pair(done, total)
+    }
+
+    fun toggleTask(task: TaskModel)         = scope.launch { taskRepo.toggleDone(task) }
+    fun toggleLockTask(task: TaskModel)     = scope.launch { taskRepo.update(task.copy(isLocked = !task.isLocked)) }
+    fun toggleLockChecklist(cl: ChecklistModel) = scope.launch { checklistRepo.update(cl.copy(isLocked = !cl.isLocked)) }
+    fun toggleLockDDay(d: DDayModel)        = scope.launch { ddayRepo.update(d.copy(isLocked = !d.isLocked)) }
+    fun toggleLockMemo(memo: MemoModel) = scope.launch { memoRepo?.update(memo.copy(isLocked = !memo.isLocked)) }
+
+    // wholeGroup = true: 반복 그룹 전체 삭제, false: 이 회차만 삭제
+    fun deleteTask(task: TaskModel, wholeGroup: Boolean = false) = scope.launch {
+        if (wholeGroup) taskRepo.deleteGroup(task) else taskRepo.delete(task)
+    }
+    fun deleteChecklist(cl: ChecklistModel, wholeGroup: Boolean = false) = scope.launch {
+        if (wholeGroup) checklistRepo.deleteGroup(cl) else checklistRepo.delete(cl)
+    }
+    // 첨부 정리용: 그룹 전체 회차 조회 (자기 자신 포함)
+    suspend fun taskGroupMembers(t: TaskModel): List<TaskModel> =
+        t.repeatGroupId?.let { taskRepo.getByRepeatGroupId(it, -1L) } ?: listOf(t)
+    suspend fun clGroupMembers(c: ChecklistModel): List<ChecklistModel> =
+        c.repeatGroupId?.let { checklistRepo.getByGroupId(it, -1L) } ?: listOf(c)
+    fun toggleChecklist(cl: ChecklistModel) = scope.launch { checklistRepo.toggleDone(cl) }
+    fun toggleChecklistItem(item: ChecklistItemModel) =
+        scope.launch { checklistRepo.updateItem(item.copy(isDone = !item.isDone)) }
+    fun updateItemMemo(item: ChecklistItemModel, memo: String?) = scope.launch {
+        checklistRepo.updateItem(item.copy(memo = memo?.take(15)?.ifBlank { null }))
+    }
+    fun deleteChecklistItem(item: ChecklistItemModel) =
+        scope.launch { checklistRepo.deleteItem(item.id) }
+
+    fun deleteSelected() = scope.launch {
+        _selected.value.forEach { key ->
+            when {
+                key.startsWith("T:") -> key.removePrefix("T:").toLongOrNull()
+                    ?.let { taskRepo.getById(it)?.let { t -> if (!t.isLocked) taskRepo.delete(t) } }
+                key.startsWith("C:") -> key.removePrefix("C:").toLongOrNull()
+                    ?.let { checklistRepo.getById(it)?.let { c -> if (!c.isLocked) checklistRepo.delete(c) } }
+                key.startsWith("dday:") -> key.removePrefix("dday:").toLongOrNull()
+                    ?.let { ddayRepo.getById(it)?.let { d -> if (!d.isLocked) ddayRepo.delete(d) } }
+                key.startsWith("M:") -> key.removePrefix("M:").toLongOrNull()
+                    ?.let { id -> memoRepo?.getById(id)?.let { m -> if (!m.isLocked) memoRepo.deleteById(id) } }
+            }
+        }
+        _selected.value = emptySet()
+    }
+
+    fun copySelected() = scope.launch {
+        _selected.value.toList().forEach { key ->
+            when {
+                key.startsWith("T:") -> {
+                    val id = key.removePrefix("T:").toLongOrNull() ?: return@forEach
+                    taskRepo.getById(id)?.let { task ->
+                        val newId = System.currentTimeMillis()
+                        taskRepo.insert(task.copy(id = newId, title = "${task.title} (복사)",
+                            isDone = false, repeat = RepeatType.NONE,
+                            repeatEndDate = null, createdAt = newId))
+                    }
+                }
+                key.startsWith("C:") -> {
+                    val id = key.removePrefix("C:").toLongOrNull() ?: return@forEach
+                    val cl = checklistRepo.getById(id) ?: return@forEach
+                    val items = checklistRepo.getItems(id).map { it.title }
+                    val newId = System.currentTimeMillis()
+                    checklistRepo.insert(cl.copy(id = newId, title = "${cl.title} (복사)",
+                        isDone = false, repeat = RepeatType.NONE,
+                        repeatGroupId = null, createdAt = newId))
+                    items.forEachIndexed { idx, title ->
+                        checklistRepo.insertItem(ChecklistItemModel(checklistId = newId, title = title, order = idx))
+                    }
+                }
+                key.startsWith("dday:") -> {
+                    val id = key.removePrefix("dday:").toLongOrNull() ?: return@forEach
+                    ddayRepo.getById(id)?.let { d ->
+                        val newId = System.currentTimeMillis()
+                        ddayRepo.insert(d.copy(id = newId, title = "${d.title} (복사)",
+                            createdAt = newId, updatedAt = newId))
+                    }
+                }
+                key.startsWith("M:") -> {
+                    val id = key.removePrefix("M:").toLongOrNull() ?: return@forEach
+                    memoRepo?.getById(id)?.let { m ->
+                        val now = System.currentTimeMillis()
+                        memoRepo.insert(m.copy(id = now, createdAt = now, updatedAt = now))
+                    }
+                }
+            }
+        }
+        _selected.value = emptySet()
+    }
+
+    fun saveTask(task: TaskModel, detachOnly: Boolean = false) = scope.launch {
+        val existing = taskRepo.getById(task.id)
+        if (existing != null) {
+            taskRepo.saveEdit(existing, task, detachOnly)
+        } else {
+            val rs = repeatSettings
+            if (rs != null && task.repeat != RepeatType.NONE) {
+                val weeklyDay  = rs.getWeeklyDay(); val monthlyDay = rs.getMonthlyDay()
+                val firstDate  = DateUtil.firstRepeatDate(task.repeat, weeklyDay, monthlyDay)
+                val first      = task.copy(dueDate = firstDate, repeatGroupId = task.id, repeatEndDate = null)
+                taskRepo.insert(first)
+                val count = when (task.repeat) {
+                    RepeatType.DAILY   -> rs.getDailyCount()
+                    RepeatType.WEEKLY  -> rs.getWeeklyCount()
+                    RepeatType.MONTHLY -> rs.getMonthlyCount()
+                    else -> 1
+                }
+                var prevDate = firstDate
+                repeat(count - 1) { i ->
+                    val next = DateUtil.nextRepeatDate(prevDate, task.repeat, weeklyDay = weeklyDay, monthlyDay = monthlyDay)
+                    val newId = System.currentTimeMillis() + i + 1
+                    taskRepo.insert(first.copy(id = newId, dueDate = next, isDone = false, createdAt = newId))
+                    prevDate = next
+                }
+            } else taskRepo.insert(task)
+        }
+    }
+
+    fun saveNewChecklist(cl: ChecklistModel, items: List<String>) = scope.launch {
+        val rs = repeatSettings
+        if (rs != null && cl.repeat != RepeatType.NONE) {
+            val weeklyDay  = rs.getWeeklyDay(); val monthlyDay = rs.getMonthlyDay()
+            val groupId    = cl.id
+            val firstDate  = DateUtil.firstRepeatDate(cl.repeat, weeklyDay, monthlyDay)
+            val first      = cl.copy(dueDate = firstDate, repeatGroupId = groupId)
+            checklistRepo.insert(first)
+            items.forEachIndexed { idx, title ->
+                checklistRepo.insertItem(ChecklistItemModel(checklistId = first.id, title = title, order = idx))
+            }
+            val count = when (cl.repeat) {
+                RepeatType.DAILY   -> rs.getDailyCount()
+                RepeatType.WEEKLY  -> rs.getWeeklyCount()
+                RepeatType.MONTHLY -> rs.getMonthlyCount()
+                else -> 1
+            }
+            var prevDate = firstDate
+            repeat(count - 1) { i ->
+                val next = DateUtil.nextRepeatDate(prevDate, cl.repeat, weeklyDay = weeklyDay, monthlyDay = monthlyDay)
+                val newId = System.currentTimeMillis() + i + 1
+                checklistRepo.insert(first.copy(id = newId, dueDate = next, isDone = false, createdAt = newId))
+                items.forEachIndexed { idx, title ->
+                    checklistRepo.insertItem(ChecklistItemModel(checklistId = newId, title = title, order = idx))
+                }
+                prevDate = next
+            }
+        } else {
+            checklistRepo.insert(cl)
+            items.forEachIndexed { idx, title ->
+                checklistRepo.insertItem(ChecklistItemModel(checklistId = cl.id, title = title, order = idx))
+            }
+        }
+    }
+
+    // CSV import 전용: 완료여부 포함 하위항목 저장
+    fun saveNewChecklistWithItems(cl: ChecklistModel, items: List<Pair<String, Boolean>>) = scope.launch {
+        val rs = repeatSettings
+        val firstDate = if (rs != null && cl.repeat != RepeatType.NONE)
+            DateUtil.firstRepeatDate(cl.repeat, rs.getWeeklyDay(), rs.getMonthlyDay()) else cl.dueDate
+        val clToSave = cl.copy(dueDate = firstDate, repeatGroupId = if (cl.repeat != RepeatType.NONE) cl.id else null)
+        checklistRepo.insert(clToSave)
+        items.forEachIndexed { idx, (title, isDone) ->
+            checklistRepo.insertItem(ChecklistItemModel(
+                checklistId = clToSave.id, title = title, isDone = isDone, order = idx))
+        }
+    }
+
+    fun saveEditChecklist(orig: ChecklistModel, updated: ChecklistModel,
+                           addedItems: List<String>, deletedItemIds: List<Long>,
+                           detachOnly: Boolean = false) = scope.launch {
+        checklistRepo.saveEdit(orig, updated, addedItems, deletedItemIds, detachOnly)
+    }
+
+    suspend fun getChecklistItems(checklistId: Long): List<ChecklistItemModel> =
+        checklistRepo.getItems(checklistId)
+
+    /** 검색어를 포함하는 체크리스트 ID 집합 (하위항목 포함) */
+    suspend fun searchChecklistIds(query: String): Set<Long> {
+        val q = checklists.value
+        val matchIds = mutableSetOf<Long>()
+        val ql = query.lowercase()
+        q.forEach { cl ->
+            if (cl.title.lowercase().contains(ql) || cl.note?.lowercase()?.contains(ql) == true) {
+                matchIds.add(cl.id)
+            } else {
+                val items = checklistRepo.getItems(cl.id)
+                if (items.any { it.title.lowercase().contains(ql) }) matchIds.add(cl.id)
+            }
+        }
+        return matchIds
+    }
+
+    fun addChecklistItem(checklistId: Long, title: String) = scope.launch {
+        val items = checklistRepo.getItems(checklistId)
+        checklistRepo.addItemToGroup(ChecklistItemModel(checklistId = checklistId, title = title, order = items.size))
+    }
+
+    fun addCategory(name: String)    = scope.launch { categoryRepo.insert(name.take(6)) }
+    fun deleteCategory(name: String) = scope.launch { categoryRepo.delete(name) }
+
+    fun saveDDay(d: DDayModel) = scope.launch {
+        if (ddayRepo.getById(d.id) != null) ddayRepo.update(d)
+        else ddayRepo.insert(d)
+    }
+    fun deleteDDay(d: DDayModel) = scope.launch { ddayRepo.delete(d) }
+}
