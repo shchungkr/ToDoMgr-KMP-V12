@@ -1,0 +1,40 @@
+CREATE TABLE IF NOT EXISTS attachments (
+    id          TEXT PRIMARY KEY NOT NULL,   -- UUID
+    ownerType   TEXT NOT NULL,               -- "task" | "checklist"
+    ownerId     INTEGER NOT NULL,
+    fileName    TEXT NOT NULL,               -- 원본 파일명 (표시용)
+    localPath   TEXT NOT NULL,               -- 로컬 저장 경로
+    dropboxPath TEXT,                        -- 드롭박스 경로 (업로드 완료 후)
+    mimeType    TEXT NOT NULL DEFAULT '',
+    fileSize    INTEGER NOT NULL DEFAULT 0,
+    uploadState TEXT NOT NULL DEFAULT 'pending',  -- pending | uploading | done | error
+    createdAt   INTEGER NOT NULL
+);
+
+selectByOwner:
+SELECT * FROM attachments WHERE ownerType=? AND ownerId=? ORDER BY createdAt ASC;
+
+selectAll:
+SELECT * FROM attachments ORDER BY createdAt ASC;
+
+selectById:
+SELECT * FROM attachments WHERE id=?;
+
+selectPending:
+SELECT * FROM attachments WHERE uploadState='pending' OR uploadState='error';
+
+insert:
+INSERT OR REPLACE INTO attachments (id, ownerType, ownerId, fileName, localPath, dropboxPath, mimeType, fileSize, uploadState, createdAt)
+VALUES (?,?,?,?,?,?,?,?,?,?);
+
+updateDropboxPath:
+UPDATE attachments SET dropboxPath=?, uploadState='done' WHERE id=?;
+
+updateUploadState:
+UPDATE attachments SET uploadState=? WHERE id=?;
+
+delete:
+DELETE FROM attachments WHERE id=?;
+
+deleteByOwner:
+DELETE FROM attachments WHERE ownerType=? AND ownerId=?;

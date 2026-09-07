@@ -1,0 +1,21 @@
+CREATE TABLE IF NOT EXISTS deleted_log (
+    id INTEGER PRIMARY KEY NOT NULL,
+    type TEXT NOT NULL,
+    deletedAt INTEGER NOT NULL DEFAULT 0
+);
+
+insertLog:
+INSERT OR REPLACE INTO deleted_log (id, type, deletedAt)
+VALUES (?, ?, ?);
+
+selectAllLogs:
+SELECT * FROM deleted_log;
+
+deleteLog:
+DELETE FROM deleted_log WHERE id = ?;
+
+clearLogs:
+DELETE FROM deleted_log;
+
+deleteOlderThan:
+DELETE FROM deleted_log WHERE deletedAt < ?;

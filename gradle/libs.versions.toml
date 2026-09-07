@@ -1,0 +1,27 @@
+[versions]
+kotlin = "2.0.0"
+compose-multiplatform = "1.6.11"
+sqldelight = "2.0.2"
+coroutines = "1.8.1"
+dropbox = "7.0.0"
+okhttp = "4.12.0"
+
+[libraries]
+# Coroutines
+coroutines-core   = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-core",  version.ref = "coroutines" }
+coroutines-swing  = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-swing",  version.ref = "coroutines" }
+
+# SQLDelight (Desktop)
+sqldelight-driver-sqlite  = { group = "app.cash.sqldelight", name = "sqlite-driver",        version.ref = "sqldelight" }
+sqldelight-coroutines     = { group = "app.cash.sqldelight", name = "coroutines-extensions", version.ref = "sqldelight" }
+sqldelight-sqlite-dialect = { group = "app.cash.sqldelight", name = "sqlite-3-38-dialect",  version.ref = "sqldelight" }
+
+# Dropbox
+dbx-core = { group = "com.dropbox.core", name = "dropbox-core-sdk", version.ref = "dropbox" }
+okhttp   = { group = "com.squareup.okhttp3", name = "okhttp",        version.ref = "okhttp"  }
+
+[plugins]
+kotlin-multiplatform  = { id = "org.jetbrains.kotlin.multiplatform",    version.ref = "kotlin" }
+compose-multiplatform = { id = "org.jetbrains.compose",                  version.ref = "compose-multiplatform" }
+compose-compiler      = { id = "org.jetbrains.kotlin.plugin.compose",   version.ref = "kotlin" }
+sqldelight            = { id = "app.cash.sqldelight",                    version.ref = "sqldelight" }

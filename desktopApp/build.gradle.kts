@@ -1,0 +1,107 @@
+import org.jetbrains.compose.desktop.application.dsl.TargetFormat
+
+plugins {
+    alias(libs.plugins.kotlin.multiplatform)
+    alias(libs.plugins.compose.multiplatform)
+    alias(libs.plugins.compose.compiler)
+    alias(libs.plugins.sqldelight)
+}
+
+// 버전은 git tag에서 읽거나 기본값 사용
+val appVersion: String = System.getenv("APP_VERSION")
+    ?: (System.getenv("GITHUB_REF_NAME")
+        ?.removePrefix("v")
+        ?.takeIf { it.matches(Regex("""\d+\.\d+\.\d+""")) })
+    ?: "1.0.0"
+
+kotlin {
+    jvmToolchain(17)
+    jvm("desktop")
+
+    sourceSets {
+        val desktopMain by getting {
+            dependencies {
+                implementation(project(":shared"))
+                implementation(compose.desktop.currentOs)
+                implementation(compose.material3)
+                implementation(compose.materialIconsExtended)
+                implementation(libs.coroutines.swing)
+                implementation(libs.sqldelight.driver.sqlite)
+                implementation(libs.sqldelight.coroutines)
+                implementation(libs.dbx.core)
+                implementation(libs.okhttp)
+                implementation("org.json:json:20240303")
+            }
+        }
+    }
+}
+
+sqldelight {
+    databases {
+        create("AppDatabase") {
+            packageName.set("com.done.app.db")
+            srcDirs("src/desktopMain/sqldelight")
+        }
+    }
+    linkSqlite.set(true)
+}
+
+compose.desktop {
+    application {
+        mainClass = "com.done.app.MainKt"
+
+        nativeDistributions {
+            targetFormats(TargetFormat.Dmg, TargetFormat.Msi)
+
+            packageName    = "ToDoMgr"
+            packageVersion = appVersion
+            description    = "A simple, cross-platform To-Do manager"
+            copyright      = "© 2025 shchung"
+            vendor         = "shchung"
+
+            modules(
+                "java.sql",
+                "java.naming",
+                "java.logging",
+                "java.desktop",
+                "jdk.unsupported",
+                // 네트워크/HTTPS (Dropbox 동기화 필수)
+                "java.net.http",
+                "jdk.crypto.ec",
+                "jdk.crypto.cryptoki",
+                "jdk.security.auth",
+                "java.security.jgss",
+                "jdk.zipfs"
+            )
+
+            macOS {
+                bundleID    = "com.done.app"
+                appCategory = "public.app-category.productivity"
+                iconFile.set(project.file("src/desktopMain/resources/AppIcon.icns"))
+            }
+
+            windows {
+                menuGroup      = "ToDoMgr"
+                perUserInstall = true
+                upgradeUuid    = "A1B2C3D4-E5F6-7890-ABCD-EF1234567890"
+                iconFile.set(project.file("src/desktopMain/resources/AppIcon.ico"))
+                shortcut       = true
+                dirChooser     = true
+            }
+        }
+
+        jvmArgs(
+            "-Xmx512m",
+            "-Xms128m",
+            "-Dfile.encoding=UTF-8"
+        )
+    }
+}
+
+// 컴파일 타임 UTF-8 강제 (Windows 빌드 환경 한글 깨짐 방지)
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+    kotlinOptions.freeCompilerArgs += listOf("-Xjvm-default=all")
+}
+tasks.withType<JavaCompile>().configureEach {
+    options.encoding = "UTF-8"
+}

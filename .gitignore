@@ -1,0 +1,19 @@
+# Gradle
+.gradle/
+build/
+**/build/
+*.iml
+.idea/
+
+# Android
+local.properties
+*.apk
+*.aab
+*.keystore
+
+# macOS
+.DS_Store
+**/.DS_Store
+
+# Compose Desktop 빌드 산출물
+desktopApp/build/
