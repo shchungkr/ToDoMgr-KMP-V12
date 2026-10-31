@@ -175,3 +175,15 @@ tasks / checklists / items / ddays / memos / categories / deleted_ids / attachme
 - `deleted_ids`: `{ id, type, deletedAt }` — type: `task` | `checklist` | `dday` | `memo`
 - `categories`: remote 비어있으면 삭제 스킵
 - 모든 항목 타입에 `isLocked` 필드 포함
+
+## 구글 캘린더 연동 (v16)
+
+- 설정 → "구글 캘린더"에서 OAuth 클라이언트 ID/보안 비밀(구글 콘솔의 '데스크톱 앱' 유형)을 입력하고 "구글 계정 연결"
+- 브라우저에서 로그인 후 승인하면 로컬 루프백(127.0.0.1)으로 응답을 받아 리프레시 토큰을 저장 (Java Preferences `com/done/todomgr/gcal`)
+- 범위: `calendar.events` / 캘린더 ID 기본값 `primary` (설정에서 변경 가능)
+- 할일 패널의 "구글 캘린더에 등록" 스위치: 켜고 저장하면 일정 추가, 이미 등록된 할일은 수정(patch), 끄면 삭제
+- 일정 ID(`googleEventId`)는 tasks 테이블과 Dropbox JSON(`tasks[].googleEventId`)에 저장되어 기기 간 공유
+- 날짜 규칙: 시작+마감 → 종일 기간 / 마감+시간 → 1시간 일정 / 마감만 → 종일 / 시작만 → 시작일 종일
+- 반복 할일은 대상 아님 (반복으로 바꾸면 기존 일정 삭제), 할일 삭제 시 일정도 삭제
+- 구글 콘솔이 '테스트' 상태면 리프레시 토큰이 7일 후 만료 → 설정에서 다시 연결
+- DB: `tasks.googleEventId TEXT` 컬럼을 .sq 맨 끝에 추가 (ALTER TABLE 순서와 일치)

@@ -64,6 +64,60 @@ fun TaskPanel(
     val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
 
+    // ── 구글 캘린더 연동
+    val gcal = remember { com.done.app.data.GoogleCalendar.service }
+    val calConnected = remember { gcal.isConnected }
+    var calOn    by remember(task?.id) { mutableStateOf(task?.googleEventId != null) }
+    var calError by remember(task?.id) { mutableStateOf<String?>(null) }
+    var calBusy  by remember(task?.id) { mutableStateOf(false) }
+
+    // 현재 입력값으로 모델 생성 (googleEventId 는 기존 값 유지 — 아래 saveWithCalendar 에서 갱신)
+    fun buildModel(): TaskModel = TaskModel(
+        id = taskId, title = title.trim(), note = note.trim(),
+        dueDate   = if (hasRepeat) null else dueDate.takeIf { it.isNotBlank() },
+        dueTime   = if (hasRepeat) null else dueTime.takeIf { it.isNotBlank() },
+        startDate = startDate.takeIf { it.isNotBlank() },
+        category  = selCat, repeat = repeat, repeatEndDate = null,
+        isDone      = task?.isDone ?: false,
+        completedAt = task?.completedAt,
+        createdAt   = task?.createdAt ?: System.currentTimeMillis(),
+        isLocked    = task?.isLocked ?: false,
+        googleEventId = task?.googleEventId
+    )
+
+    // 저장: 구글 캘린더 반영(추가/수정/삭제) 후 onSave. 캘린더 실패 시 메시지를 보여주고,
+    // 한 번 더 저장을 누르면 캘린더 변경 없이 할일만 저장한다.
+    fun saveWithCalendar() {
+        val base = buildModel()
+        val existing = base.googleEventId
+        val wantEvent = calOn && !hasRepeat
+        val needCalendar = calConnected && calError == null && (wantEvent || existing != null)
+        val finish: (TaskModel) -> Unit = { m ->
+            onSave(m, emptyList(), releaseDetach)
+            scope.launch { commitAttachDeletes?.invoke(); onAttachmentChanged?.invoke() }
+        }
+        if (!needCalendar) { finish(base); return }
+        calBusy = true
+        scope.launch {
+            if (wantEvent) {
+                val r = gcal.upsertEvent(base)
+                calBusy = false
+                r.fold(
+                    onSuccess = { id -> finish(base.copy(googleEventId = id)) },
+                    onFailure = { calError = (it.message ?: "캘린더 반영 실패") + "\n다시 저장하면 캘린더 없이 저장돼요" }
+                )
+            } else {
+                // 스위치 끔 / 반복으로 전환 → 기존 일정 삭제
+                val r = gcal.deleteEvent(existing!!)
+                calBusy = false
+                r.fold(
+                    onSuccess = { finish(base.copy(googleEventId = null)) },
+                    onFailure = { calError = (it.message ?: "캘린더 삭제 실패") + "\n다시 저장하면 일정은 그대로 두고 저장돼요" }
+                )
+            }
+        }
+    }
+
     Box(
         modifier = Modifier.fillMaxHeight().width(panelWidth).background(AppColors.surface)
     ) {
@@ -241,6 +295,25 @@ fun TaskPanel(
                 }
             }
 
+            // ── 구글 캘린더 (설정에서 연결된 경우에만, 반복 할일 제외)
+            if (calConnected && !hasRepeat) {
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("구글 캘린더에 등록", style = AppType.label)
+                        Text(if (task?.googleEventId != null) "등록됨 · 저장하면 일정도 함께 수정돼요"
+                             else "마감일(또는 시작날짜)이 일정 날짜가 돼요",
+                            style = AppType.caption, color = AppColors.textHint)
+                    }
+                    Switch(checked = calOn, onCheckedChange = { calOn = it; calError = null })
+                }
+                calError?.let { Text(it, style = AppType.caption, color = AppColors.danger) }
+            } else if (calConnected && hasRepeat && task?.googleEventId != null) {
+                Text("반복으로 바꾸면 기존 구글 캘린더 일정은 삭제돼요",
+                    style = AppType.caption, color = AppColors.textHint)
+                calError?.let { Text(it, style = AppType.caption, color = AppColors.danger) }
+            }
+
             // ── 첨부파일
             if (attachmentRepo != null) {
                 HorizontalDivider(color = AppColors.border)
@@ -264,28 +337,13 @@ fun TaskPanel(
                     onDismiss()
                 }) { Text("취소", color = AppColors.textHint) }
                 Button(
+                    enabled = !calBusy,
                     onClick = {
                         if (title.isBlank()) { titleErr = true; return@Button }
                         if (startDate.isNotBlank() && dueDate.isNotBlank() && startDate > dueDate) {
                             dateErr = true; return@Button
                         }
-                        val performSave: () -> Unit = {
-                            val wasDone = task?.isDone ?: false
-                            onSave(TaskModel(
-                                id = taskId, title = title.trim(), note = note.trim(),
-                                dueDate   = if (hasRepeat) null else dueDate.takeIf { it.isNotBlank() },
-                                dueTime   = if (hasRepeat) null else dueTime.takeIf { it.isNotBlank() },
-                                startDate = startDate.takeIf { it.isNotBlank() },
-                                category  = selCat, repeat = repeat, repeatEndDate = null,
-                                isDone      = wasDone,
-                                completedAt = task?.completedAt,
-                                createdAt   = task?.createdAt ?: System.currentTimeMillis()
-                            ), emptyList(), releaseDetach)
-                            scope.launch {
-                                commitAttachDeletes?.invoke()
-                                onAttachmentChanged?.invoke()
-                            }
-                        }
+                        val performSave: () -> Unit = { saveWithCalendar() }
                         // 주기 변경/일반→반복은 그룹 재생성 → 기존 첨부 유실 경고
                         val caseRegen = task != null && task.repeat != repeat && repeat != RepeatType.NONE
                         if (caseRegen && attachmentRepo != null) {
@@ -387,18 +445,7 @@ fun TaskPanel(
             confirmButton = {
                 Button(onClick = {
                     showAttachLossWarning = false
-                    val wasDone = task?.isDone ?: false
-                    onSave(TaskModel(
-                        id = taskId, title = title.trim(), note = note.trim(),
-                        dueDate   = if (hasRepeat) null else dueDate.takeIf { it.isNotBlank() },
-                        dueTime   = if (hasRepeat) null else dueTime.takeIf { it.isNotBlank() },
-                        startDate = startDate.takeIf { it.isNotBlank() },
-                        category  = selCat, repeat = repeat, repeatEndDate = null,
-                        isDone      = wasDone,
-                        completedAt = task?.completedAt,
-                        createdAt   = task?.createdAt ?: System.currentTimeMillis()
-                    ), emptyList(), releaseDetach)
-                    scope.launch { commitAttachDeletes?.invoke(); onAttachmentChanged?.invoke() }
+                    saveWithCalendar()
                 }, colors = ButtonDefaults.buttonColors(containerColor = AppColors.danger)) {
                     Text("계속", color = Color.White)
                 }
