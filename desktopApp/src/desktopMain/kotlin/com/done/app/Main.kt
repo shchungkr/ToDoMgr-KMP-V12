@@ -110,6 +110,9 @@ private fun runApp(appDir: File) = application {
         } catch (_: Exception) { }
         try { driver.execute(null, "ALTER TABLE checklists ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)
         } catch (_: Exception) { }
+        // googleEventId 컬럼 추가 (구글 캘린더 연동) — .sq 선언 순서상 맨 끝이므로 ALTER와 일치
+        try { driver.execute(null, "ALTER TABLE tasks ADD COLUMN googleEventId TEXT", 0)
+        } catch (_: Exception) { }
         try { driver.execute(null, "ALTER TABLE ddays ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)
         } catch (_: Exception) { }
         try { driver.execute(null, "ALTER TABLE memos ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)

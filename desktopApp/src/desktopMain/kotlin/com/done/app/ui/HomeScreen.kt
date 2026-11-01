@@ -880,6 +880,12 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                 onAttachmentChanged = { vm.notifyAttachmentChanged() },
                 onDismiss = { showAddTask = false; editTask = null },
                 onSave = { t, _, detachOnly -> vm.saveTask(t, detachOnly); showAddTask = false; editTask = null; scope.launch { syncManager?.notifyChanged() } },
+                onSaveKeepOpen = { t, detachOnly ->
+                    val job = vm.saveTask(t, detachOnly)
+                    scope.launch { job.join(); syncManager?.notifyChanged() }
+                    job
+                },
+                onEventLinked = { id, eid -> vm.linkGoogleEvent(id, eid).invokeOnCompletion { scope.launch { syncManager?.notifyChanged() } } },
                 onDelete = { t, whole -> if (!t.isLocked) {
                     scope.launch {
                         val targets = if (whole) vm.taskGroupMembers(t) else listOf(t)

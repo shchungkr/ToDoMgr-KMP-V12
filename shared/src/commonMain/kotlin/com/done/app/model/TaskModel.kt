@@ -16,5 +16,6 @@ data class TaskModel(
     val updatedAt: Long = System.currentTimeMillis(),
     val completedAt: Long? = null,
     val startDate: String? = null,
-    val isLocked: Boolean = false
+    val isLocked: Boolean = false,
+    val googleEventId: String? = null   // 구글 캘린더 일정 ID (연동된 경우)
 )

@@ -628,6 +628,11 @@ class HomeViewModel(
         _selected.value = emptySet()
     }
 
+    /** 구글 캘린더 일정 ID 를 할일에 기록 (updatedAt 갱신 → 동기화) */
+    fun linkGoogleEvent(taskId: Long, eventId: String?) = scope.launch {
+        taskRepo.getById(taskId)?.let { taskRepo.update(it.copy(googleEventId = eventId)) }
+    }
+
     fun saveTask(task: TaskModel, detachOnly: Boolean = false) = scope.launch {
         val existing = taskRepo.getById(task.id)
         if (existing != null) {
