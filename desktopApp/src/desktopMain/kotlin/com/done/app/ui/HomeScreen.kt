@@ -77,6 +77,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
     val categories  by vm.categories.collectAsState()
     val selectedCat by vm.selectedCategory.collectAsState()
     val filterDate  by vm.filterDate.collectAsState()
+    val statsFilter by vm.statsFilter.collectAsState()
     val isTodayMenu by vm.isTodayMenu.collectAsState()
     val isMemoMenu  by vm.isMemoMenu.collectAsState()
     val isUnassigned by vm.isCategoryUnassigned.collectAsState()
@@ -131,7 +132,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
     }
 
     // 메뉴 선택(탭/필터/카테고리) 변경 시 목록 최상단으로 스크롤
-    LaunchedEffect(filterDate, currentTab, selectedCat, isTodayMenu, isMemoMenu, isUnassigned) {
+    LaunchedEffect(filterDate, currentTab, selectedCat, isTodayMenu, isMemoMenu, isUnassigned, statsFilter) {
         listState.animateScrollToItem(0)
         if (isTodayMenu || selectedCat != null || isMemoMenu || isUnassigned) { showSearchBar = false; vm.clearSearch() }
     }
@@ -234,7 +235,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                 vm = vm, isTodayMenu = isTodayMenu, itemCounts = itemCounts, ddays = filteredDDays,
                 topKey = topKey, hideCompletedToday = hideCompleted,
                 // 완료탭·캘린더 필터에서는 완료숨김 비적용
-                hideCompletedGlobal = if (currentTab == HomeTab.DONE || (filterDate != null && !isTodayMenu)) false else hideCompleted)
+                hideCompletedGlobal = if (currentTab == HomeTab.DONE || statsFilter != null || (filterDate != null && !isTodayMenu)) false else hideCompleted)
             if (selectedCat != null) {
                 val catMemos = memos.filter { it.category == selectedCat }
                 if (catMemos.isNotEmpty()) {
@@ -256,6 +257,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
     // 헤더에 표시할 제목 계산
     // 상단 타이틀 계산
     val headerTitle = when {
+        statsFilter != null          -> "통계 목록"
         isMemoMenu                   -> "메모"
         isUnassigned                 -> "미지정"
         isTodayMenu -> {
@@ -275,7 +277,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
         currentTab == HomeTab.UNDONE -> "미완료"
         else                         -> "전체"
     }
-    val countResult = remember(tasks, checklists, ddays, rawDdays, memos, isTodayMenu, selectedCat, filterDate, isMemoMenu, isUnassigned, currentTab, searchQuery) {
+    val countResult = remember(tasks, checklists, ddays, rawDdays, memos, isTodayMenu, selectedCat, filterDate, isMemoMenu, isUnassigned, currentTab, searchQuery, statsFilter) {
         when {
             // 메모 메뉴 (탭 조건보다 먼저)
             isMemoMenu -> {
@@ -359,6 +361,25 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
     Box(Modifier.fillMaxSize()) {
     // ── 목록 영역 (항상 전체 크기 유지)
     Column(Modifier.fillMaxSize().background(AppColors.bg)) {
+
+        // ── 통계 목록 필터 배너 (해제하면 통계 화면으로 복귀)
+        statsFilter?.let { sf ->
+            Row(modifier = Modifier.fillMaxWidth()
+                .background(AppColors.primaryLight)
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.BarChart, null, modifier = Modifier.size(12.dp), tint = AppColors.primary)
+                Spacer(Modifier.width(6.dp))
+                Text("통계 · ${sf.label} 목록만 표시 중", style = AppType.caption, color = AppColors.primary,
+                    fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                TextButton(onClick = {
+                    vm.clearStatsFilter()
+                    onNavigate(NavScreen.STATS)
+                }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Text("해제", style = AppType.caption, color = AppColors.primary)
+                }
+            }
+        }
 
         // ── 날짜 필터 배너 (오늘 메뉴는 2섹션으로 표시하므로 배너 숨김)
         if (filterDate != null && !isTodayMenu) {
@@ -514,7 +535,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                 verticalAlignment = Alignment.CenterVertically) {
                 // 완료숨김 토글 (캘린더 필터 중에는 숨김)
                 val isCalendarFilter = filterDate != null && !isTodayMenu
-                val showHideBtn = !isCalendarFilter && (isTodayMenu ||
+                val showHideBtn = statsFilter == null && !isCalendarFilter && (isTodayMenu ||
                     (!isMemoMenu &&
                      currentTab == HomeTab.ALL &&
                      filterDate == null))
@@ -677,7 +698,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                         totalCount = item.totalCount, expanded = item.expanded,
                         isSelected = vm.isClSelected(item.cl.id),
                         categories = categories,
-                        onCheck    = { scope.launch { vm.toggleChecklist(item.cl); syncManager?.notifyChanged() } },
+                        onCheck    = { scope.launch { vm.toggleChecklist(item.cl).join(); syncManager?.notifyChanged() } },
                         onClick    = { if (vm.hasSelection()) vm.toggleSelectCl(item.cl.id) else vm.toggleExpand(item.cl.id) },
                         onLongClick = { vm.toggleSelectCl(item.cl.id) },
                         onEdit     = {
@@ -880,6 +901,12 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                 onAttachmentChanged = { vm.notifyAttachmentChanged() },
                 onDismiss = { showAddTask = false; editTask = null },
                 onSave = { t, _, detachOnly -> vm.saveTask(t, detachOnly); showAddTask = false; editTask = null; scope.launch { syncManager?.notifyChanged() } },
+                onSaveKeepOpen = { t, detachOnly ->
+                    val job = vm.saveTask(t, detachOnly)
+                    scope.launch { job.join(); syncManager?.notifyChanged() }
+                    job
+                },
+                onEventLinked = { id, eid -> vm.linkGoogleEvent(id, eid).invokeOnCompletion { scope.launch { syncManager?.notifyChanged() } } },
                 onDelete = { t, whole -> if (!t.isLocked) {
                     scope.launch {
                         val targets = if (whole) vm.taskGroupMembers(t) else listOf(t)

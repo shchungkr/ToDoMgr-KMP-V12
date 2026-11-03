@@ -13,7 +13,8 @@ data class ChecklistModel(
     val updatedAt: Long = System.currentTimeMillis(),
     val completedAt: Long? = null,
     val startDate: String? = null,
-    val isLocked: Boolean = false
+    val isLocked: Boolean = false,
+    val repeatNextWeek: Boolean = false   // 주간운동: 완료 시 다음 주 체크리스트 자동 생성
 )
 
 data class ChecklistItemModel(

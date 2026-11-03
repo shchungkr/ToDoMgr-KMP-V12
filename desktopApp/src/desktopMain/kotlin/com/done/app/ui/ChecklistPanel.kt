@@ -46,6 +46,7 @@ fun ChecklistPanel(
     var titleErr by remember(checklist?.id) { mutableStateOf(false) }
     var itemErr  by remember(checklist?.id) { mutableStateOf(false) }
     var dateErr  by remember(checklist?.id) { mutableStateOf(false) }
+    var nextWeek by remember(checklist?.id) { mutableStateOf(checklist?.repeatNextWeek ?: false) }
 
     val isNew = checklist == null
     val clId = remember(checklist?.id) { checklist?.id ?: System.currentTimeMillis() }
@@ -291,6 +292,17 @@ fun ChecklistPanel(
                 }
             }
 
+            // 주간운동: 차주반복 (완료하면 바로 다음 주 월~일 체크리스트 자동 생성)
+            if (title.trim() == "주간운동" && !hasRepeat) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("차주반복", style = AppType.body)
+                        Text("완료하면 다음 주 월~일 체크리스트를 자동 생성", style = AppType.caption, color = AppColors.textSecondary)
+                    }
+                    Switch(checked = nextWeek, onCheckedChange = { nextWeek = it })
+                }
+            }
+
             // 첨부파일
             if (attachmentRepo != null) {
                 HorizontalDivider(color = AppColors.border)
@@ -322,7 +334,9 @@ fun ChecklistPanel(
                             category = selCat, repeat = repeat, repeatGroupId = checklist?.repeatGroupId,
                             isDone = wasDone,
                             completedAt = checklist?.completedAt,
-                            createdAt = checklist?.createdAt ?: System.currentTimeMillis()),
+                            createdAt = checklist?.createdAt ?: System.currentTimeMillis(),
+                            isLocked = checklist?.isLocked ?: false,
+                            repeatNextWeek = nextWeek && title.trim() == "주간운동" && !hasRepeat),
                             addedTitles, deletedIds, releaseDetach)
                         scope.launch { commitAttachDeletes?.invoke(); onAttachmentChanged?.invoke() }
                     }
@@ -426,7 +440,9 @@ fun ChecklistPanel(
                         category = selCat, repeat = repeat, repeatGroupId = checklist?.repeatGroupId,
                         isDone = wasDone,
                         completedAt = checklist?.completedAt,
-                        createdAt = checklist?.createdAt ?: System.currentTimeMillis()),
+                        createdAt = checklist?.createdAt ?: System.currentTimeMillis(),
+                        isLocked = checklist?.isLocked ?: false,
+                        repeatNextWeek = nextWeek && title.trim() == "주간운동" && !hasRepeat),
                         addedTitles, deletedIds, releaseDetach)
                     scope.launch { commitAttachDeletes?.invoke(); onAttachmentChanged?.invoke() }
                 }, colors = ButtonDefaults.buttonColors(containerColor = AppColors.danger)) {
