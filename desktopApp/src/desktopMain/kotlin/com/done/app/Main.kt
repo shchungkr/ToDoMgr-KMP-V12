@@ -110,6 +110,9 @@ private fun runApp(appDir: File) = application {
         } catch (_: Exception) { }
         try { driver.execute(null, "ALTER TABLE checklists ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)
         } catch (_: Exception) { }
+        // googleEventId 컬럼 추가 (구글 캘린더 연동) — .sq 선언 순서상 맨 끝이므로 ALTER와 일치
+        try { driver.execute(null, "ALTER TABLE tasks ADD COLUMN googleEventId TEXT", 0)
+        } catch (_: Exception) { }
         try { driver.execute(null, "ALTER TABLE ddays ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)
         } catch (_: Exception) { }
         try { driver.execute(null, "ALTER TABLE memos ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)
@@ -158,6 +161,11 @@ private fun runApp(appDir: File) = application {
                 driver.execute(null, "ALTER TABLE checklists_new RENAME TO checklists", 0)
                 driver.execute(null, "PRAGMA foreign_keys=ON", 0)
             }
+        } catch (_: Exception) { }
+
+        // repeatNextWeek 컬럼 추가 (주간운동 차주반복) — .sq 선언 순서상 맨 끝이므로 ALTER와 일치
+        // (위 물리 순서 정규화 이후에 실행해야 재구성 테이블에도 안전)
+        try { driver.execute(null, "ALTER TABLE checklists ADD COLUMN repeatNextWeek INTEGER NOT NULL DEFAULT 0", 0)
         } catch (_: Exception) { }
 
         // memo 컬럼 추가 (하위항목 짧은 메모)

@@ -222,7 +222,8 @@ class DesktopSyncManager(
                     updatedAt     = remoteUpdatedAt,
                     completedAt   = o.optLong("completedAt", 0).takeIf { it != 0L },
                     startDate     = o.optString("startDate", "").takeIf { it.isNotBlank() },
-                    isLocked      = o.optBoolean("isLocked", false)
+                    isLocked      = o.optBoolean("isLocked", false),
+                    googleEventId = o.optString("googleEventId", "").takeIf { it.isNotBlank() }
                 )
                 val local = taskRepo.getById(remoteId)
                 when {
@@ -256,7 +257,8 @@ class DesktopSyncManager(
                     updatedAt     = remoteUpdatedAt,
                     completedAt   = o.optLong("completedAt", 0).takeIf { it != 0L },
                     startDate     = o.optString("startDate", "").takeIf { it.isNotBlank() },
-                    isLocked      = o.optBoolean("isLocked", false)
+                    isLocked      = o.optBoolean("isLocked", false),
+                    repeatNextWeek = o.optBoolean("repeatNextWeek", false)
                 )
                 val local = checklistRepo.getById(remoteId)
                 when {
