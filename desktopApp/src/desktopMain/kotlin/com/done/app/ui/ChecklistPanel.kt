@@ -46,6 +46,7 @@ fun ChecklistPanel(
     var titleErr by remember(checklist?.id) { mutableStateOf(false) }
     var itemErr  by remember(checklist?.id) { mutableStateOf(false) }
     var dateErr  by remember(checklist?.id) { mutableStateOf(false) }
+    var nextWeek by remember(checklist?.id) { mutableStateOf(checklist?.repeatNextWeek ?: false) }
 
     val isNew = checklist == null
     val clId = remember(checklist?.id) { checklist?.id ?: System.currentTimeMillis() }
@@ -99,7 +100,7 @@ fun ChecklistPanel(
                         }
                         DropdownMenu(expanded = templateMenuOpen,
                             onDismissRequest = { templateMenuOpen = false }) {
-                            listOf("자유입력", "주간운동").forEach { t ->
+                            listOf("자유입력", "주간운동", "쇼핑목록").forEach { t ->
                                 DropdownMenuItem(text = { Text(t, style = AppType.body) }, onClick = {
                                     templateMenuOpen = false
                                     if (t == template) return@DropdownMenuItem
@@ -115,6 +116,13 @@ fun ChecklistPanel(
                                         dueDate   = mon.plusDays(6).format(fmt); dateErr = false
                                         selCat = "Health"
                                         repeat = RepeatType.NONE   // 시작날짜가 있으면 반복 불가 규칙 유지
+                                    } else if (t == "쇼핑목록") {
+                                        // 이름: 쇼핑목록(카테고리), 마감일: 일주일 후, 하위항목은 직접 추가
+                                        val fmt = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd")
+                                        title = com.done.app.util.ShoppingMemo.titleFor(selCat); titleErr = false
+                                        addedTitles = listOf(); itemErr = false
+                                        startDate = ""
+                                        dueDate = java.time.LocalDate.now().plusDays(7).format(fmt); dateErr = false
                                     } else {
                                         // 자유입력: 신규 초기 상태로 복원
                                         title = ""; addedTitles = listOf()
@@ -257,10 +265,16 @@ fun ChecklistPanel(
                     }
                     DropdownMenu(expanded = catExpanded, onDismissRequest = { catExpanded = false }) {
                         DropdownMenuItem(text = { Text("없음", style = AppType.body) },
-                            onClick = { selCat = null; catExpanded = false })
+                            onClick = {
+                                selCat = null; catExpanded = false
+                                if (isNew && template == "쇼핑목록") title = com.done.app.util.ShoppingMemo.titleFor(null)
+                            })
                         categories.forEach { cat ->
                             DropdownMenuItem(text = { Text(cat, style = AppType.body) },
-                                onClick = { selCat = cat; catExpanded = false })
+                                onClick = {
+                                    selCat = cat; catExpanded = false
+                                    if (isNew && template == "쇼핑목록") title = com.done.app.util.ShoppingMemo.titleFor(cat)
+                                })
                         }
                     }
                 }
@@ -288,6 +302,17 @@ fun ChecklistPanel(
                                 color = if (sel) Color.White else AppColors.textSecondary)
                         }
                     }
+                }
+            }
+
+            // 주간운동: 차주반복 (완료하면 바로 다음 주 월~일 체크리스트 자동 생성)
+            if (title.trim() == "주간운동" && !hasRepeat) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("차주반복", style = AppType.body)
+                        Text("완료하면 다음 주 월~일 체크리스트를 자동 생성", style = AppType.caption, color = AppColors.textSecondary)
+                    }
+                    Switch(checked = nextWeek, onCheckedChange = { nextWeek = it })
                 }
             }
 
@@ -322,7 +347,9 @@ fun ChecklistPanel(
                             category = selCat, repeat = repeat, repeatGroupId = checklist?.repeatGroupId,
                             isDone = wasDone,
                             completedAt = checklist?.completedAt,
-                            createdAt = checklist?.createdAt ?: System.currentTimeMillis()),
+                            createdAt = checklist?.createdAt ?: System.currentTimeMillis(),
+                            isLocked = checklist?.isLocked ?: false,
+                            repeatNextWeek = nextWeek && title.trim() == "주간운동" && !hasRepeat),
                             addedTitles, deletedIds, releaseDetach)
                         scope.launch { commitAttachDeletes?.invoke(); onAttachmentChanged?.invoke() }
                     }
@@ -354,8 +381,8 @@ fun ChecklistPanel(
             onDismissRequest = { showDeleteConfirm = false },
             title = { Text(if (isRepeatItem) "반복 체크리스트 삭제" else "삭제 확인", style = AppType.title) },
             text  = { Text(
-                if (isRepeatItem) "\"$title\"은(는) 반복 체크리스트입니다.\n삭제 범위를 선택하세요."
-                else "\"$title\"을(를) 삭제할까요?\n삭제된 항목은 복구할 수 없습니다.",
+                if (isRepeatItem) "\"$title\"은(는) 반복 체크리스트입니다.\n삭제 범위를 선택하세요.\n휴지통으로 이동하며 30일 안에 복구할 수 있어요."
+                else "\"$title\"을(를) 삭제할까요?\n휴지통으로 이동하며 30일 안에 복구할 수 있어요.",
                 style = AppType.body) },
             confirmButton = {
                 if (isRepeatItem) {
@@ -388,7 +415,7 @@ fun ChecklistPanel(
             title = { Text("반복 해제", style = AppType.title) },
             text  = { Text("반복을 해제하는 방식을 선택하세요.\n\n" +
                 "· 이 항목만 분리: 이 항목만 일반 체크리스트로 바뀌고,\n  나머지 반복 회차들은 그대로 유지됩니다.\n" +
-                "· 그룹 정리: 같은 그룹의 다른 반복 회차를 모두 삭제하고\n  이 항목만 남깁니다.", style = AppType.body) },
+                "· 그룹 정리: 같은 그룹의 다른 반복 회차를 모두 삭제하고\n  이 항목만 남깁니다. (삭제된 회차는 휴지통에서 복구할 수 있어요)", style = AppType.body) },
             confirmButton = {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = {
@@ -426,7 +453,9 @@ fun ChecklistPanel(
                         category = selCat, repeat = repeat, repeatGroupId = checklist?.repeatGroupId,
                         isDone = wasDone,
                         completedAt = checklist?.completedAt,
-                        createdAt = checklist?.createdAt ?: System.currentTimeMillis()),
+                        createdAt = checklist?.createdAt ?: System.currentTimeMillis(),
+                        isLocked = checklist?.isLocked ?: false,
+                        repeatNextWeek = nextWeek && title.trim() == "주간운동" && !hasRepeat),
                         addedTitles, deletedIds, releaseDetach)
                     scope.launch { commitAttachDeletes?.invoke(); onAttachmentChanged?.invoke() }
                 }, colors = ButtonDefaults.buttonColors(containerColor = AppColors.danger)) {

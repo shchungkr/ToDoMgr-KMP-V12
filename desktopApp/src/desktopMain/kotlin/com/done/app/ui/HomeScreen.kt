@@ -77,6 +77,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
     val categories  by vm.categories.collectAsState()
     val selectedCat by vm.selectedCategory.collectAsState()
     val filterDate  by vm.filterDate.collectAsState()
+    val statsFilter by vm.statsFilter.collectAsState()
     val isTodayMenu by vm.isTodayMenu.collectAsState()
     val isMemoMenu  by vm.isMemoMenu.collectAsState()
     val isUnassigned by vm.isCategoryUnassigned.collectAsState()
@@ -131,7 +132,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
     }
 
     // 메뉴 선택(탭/필터/카테고리) 변경 시 목록 최상단으로 스크롤
-    LaunchedEffect(filterDate, currentTab, selectedCat, isTodayMenu, isMemoMenu, isUnassigned) {
+    LaunchedEffect(filterDate, currentTab, selectedCat, isTodayMenu, isMemoMenu, isUnassigned, statsFilter) {
         listState.animateScrollToItem(0)
         if (isTodayMenu || selectedCat != null || isMemoMenu || isUnassigned) { showSearchBar = false; vm.clearSearch() }
     }
@@ -234,7 +235,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                 vm = vm, isTodayMenu = isTodayMenu, itemCounts = itemCounts, ddays = filteredDDays,
                 topKey = topKey, hideCompletedToday = hideCompleted,
                 // 완료탭·캘린더 필터에서는 완료숨김 비적용
-                hideCompletedGlobal = if (currentTab == HomeTab.DONE || (filterDate != null && !isTodayMenu)) false else hideCompleted)
+                hideCompletedGlobal = if (currentTab == HomeTab.DONE || statsFilter != null || (filterDate != null && !isTodayMenu)) false else hideCompleted)
             if (selectedCat != null) {
                 val catMemos = memos.filter { it.category == selectedCat }
                 if (catMemos.isNotEmpty()) {
@@ -256,6 +257,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
     // 헤더에 표시할 제목 계산
     // 상단 타이틀 계산
     val headerTitle = when {
+        statsFilter != null          -> "통계 목록"
         isMemoMenu                   -> "메모"
         isUnassigned                 -> "미지정"
         isTodayMenu -> {
@@ -275,7 +277,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
         currentTab == HomeTab.UNDONE -> "미완료"
         else                         -> "전체"
     }
-    val countResult = remember(tasks, checklists, ddays, rawDdays, memos, isTodayMenu, selectedCat, filterDate, isMemoMenu, isUnassigned, currentTab, searchQuery) {
+    val countResult = remember(tasks, checklists, ddays, rawDdays, memos, isTodayMenu, selectedCat, filterDate, isMemoMenu, isUnassigned, currentTab, searchQuery, statsFilter) {
         when {
             // 메모 메뉴 (탭 조건보다 먼저)
             isMemoMenu -> {
@@ -359,6 +361,25 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
     Box(Modifier.fillMaxSize()) {
     // ── 목록 영역 (항상 전체 크기 유지)
     Column(Modifier.fillMaxSize().background(AppColors.bg)) {
+
+        // ── 통계 목록 필터 배너 (해제하면 통계 화면으로 복귀)
+        statsFilter?.let { sf ->
+            Row(modifier = Modifier.fillMaxWidth()
+                .background(AppColors.primaryLight)
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.BarChart, null, modifier = Modifier.size(12.dp), tint = AppColors.primary)
+                Spacer(Modifier.width(6.dp))
+                Text("통계 · ${sf.label} 목록만 표시 중", style = AppType.caption, color = AppColors.primary,
+                    fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                TextButton(onClick = {
+                    vm.clearStatsFilter()
+                    onNavigate(NavScreen.STATS)
+                }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Text("해제", style = AppType.caption, color = AppColors.primary)
+                }
+            }
+        }
 
         // ── 날짜 필터 배너 (오늘 메뉴는 2섹션으로 표시하므로 배너 숨김)
         if (filterDate != null && !isTodayMenu) {
@@ -514,7 +535,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                 verticalAlignment = Alignment.CenterVertically) {
                 // 완료숨김 토글 (캘린더 필터 중에는 숨김)
                 val isCalendarFilter = filterDate != null && !isTodayMenu
-                val showHideBtn = !isCalendarFilter && (isTodayMenu ||
+                val showHideBtn = statsFilter == null && !isCalendarFilter && (isTodayMenu ||
                     (!isMemoMenu &&
                      currentTab == HomeTab.ALL &&
                      filterDate == null))
@@ -677,7 +698,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                         totalCount = item.totalCount, expanded = item.expanded,
                         isSelected = vm.isClSelected(item.cl.id),
                         categories = categories,
-                        onCheck    = { scope.launch { vm.toggleChecklist(item.cl); syncManager?.notifyChanged() } },
+                        onCheck    = { scope.launch { vm.toggleChecklist(item.cl).join(); syncManager?.notifyChanged() } },
                         onClick    = { if (vm.hasSelection()) vm.toggleSelectCl(item.cl.id) else vm.toggleExpand(item.cl.id) },
                         onLongClick = { vm.toggleSelectCl(item.cl.id) },
                         onEdit     = {
@@ -700,7 +721,9 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                         onCheck  = { vm.toggleChecklistItem(item.item); syncManager?.notifyChanged() },
                         onDelete = { vm.deleteChecklistItem(item.item); scope.launch { syncManager?.notifyChanged() } },
                         onMemoSave = { it, memo -> vm.updateItemMemo(it, memo); scope.launch { syncManager?.notifyChanged() } },
-                        exerciseMemo = checklists.find { it.id == item.item.checklistId }?.title == "주간운동"
+                        exerciseMemo = checklists.find { it.id == item.item.checklistId }?.title == "주간운동",
+                        shoppingMemo = com.done.app.util.ShoppingMemo.isShoppingTitle(
+                            checklists.find { it.id == item.item.checklistId }?.title)
                     )
                     is ListItem.ClInfo       -> ChecklistInfoRow(cl = item.cl)
                     is ListItem.ClEditButton -> ChecklistEditButtonRow(onClick = {
@@ -880,6 +903,12 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                 onAttachmentChanged = { vm.notifyAttachmentChanged() },
                 onDismiss = { showAddTask = false; editTask = null },
                 onSave = { t, _, detachOnly -> vm.saveTask(t, detachOnly); showAddTask = false; editTask = null; scope.launch { syncManager?.notifyChanged() } },
+                onSaveKeepOpen = { t, detachOnly ->
+                    val job = vm.saveTask(t, detachOnly)
+                    scope.launch { job.join(); syncManager?.notifyChanged() }
+                    job
+                },
+                onEventLinked = { id, eid -> vm.linkGoogleEvent(id, eid).invokeOnCompletion { scope.launch { syncManager?.notifyChanged() } } },
                 onDelete = { t, whole -> if (!t.isLocked) {
                     scope.launch {
                         val targets = if (whole) vm.taskGroupMembers(t) else listOf(t)
@@ -1071,7 +1100,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                     else -> false
                 }
             }
-            Text("선택한 ${selected.size}개 항목을 삭제할까요?" +
+            Text("선택한 ${selected.size}개 항목을 삭제할까요?\n휴지통으로 이동하며 30일 안에 복구할 수 있어요." +
                 if (hasRepeatInSelection) "\n반복 항목은 선택한 회차만 삭제됩니다." else "",
                 style = AppType.body)
         },
@@ -1596,15 +1625,16 @@ fun TaskDetailPanel(task: TaskModel, categories: List<String>,
 }
 
 // ── 체크리스트 하위항목
-@Composable fun ChecklistSubRow(item: ChecklistItemModel, onCheck: () -> Unit, onDelete: () -> Unit, onMemoSave: (ChecklistItemModel, String?) -> Unit = { _, _ -> }, exerciseMemo: Boolean = false) {
+@Composable fun ChecklistSubRow(item: ChecklistItemModel, onCheck: () -> Unit, onDelete: () -> Unit, onMemoSave: (ChecklistItemModel, String?) -> Unit = { _, _ -> }, exerciseMemo: Boolean = false, shoppingMemo: Boolean = false) {
     var editingMemo by remember(item.id) { mutableStateOf(false) }
     var memoText by remember(item.id) { mutableStateOf(item.memo ?: "") }
     var hasFocusedOnce by remember(item.id) { mutableStateOf(false) }
     val focusRequester = remember { androidx.compose.ui.focus.FocusRequester() }
     var showExercisePicker by remember { mutableStateOf(false) }
+    var showShoppingPicker by remember { mutableStateOf(false) }
 
     fun saveMemo() {
-        val trimmed = memoText.take(20)
+        val trimmed = memoText.take(27)
         if (trimmed != (item.memo ?: "")) onMemoSave(item, trimmed.ifBlank { null })
         editingMemo = false
         hasFocusedOnce = false
@@ -1619,7 +1649,8 @@ fun TaskDetailPanel(task: TaskModel, categories: List<String>,
         verticalAlignment = Alignment.CenterVertically) {
         CircleCheckbox(checked = item.isDone, onCheckedChange = onCheck)
         Spacer(Modifier.width(10.dp))
-        Text(item.title, style = AppType.body,
+        // 제목이 먼저 자리를 잡고, 메모는 남는 폭에서 한 줄로 표시(넘치면 …)
+        Text(item.title, style = AppType.body, maxLines = 1,
             color = if (item.isDone) AppColors.textDone else AppColors.textSecondary,
             textDecoration = if (item.isDone) TextDecoration.LineThrough else null)
 
@@ -1632,7 +1663,7 @@ fun TaskDetailPanel(task: TaskModel, categories: List<String>,
             ) {
                 androidx.compose.foundation.text.BasicTextField(
                     value = memoText,
-                    onValueChange = { if (it.length <= 20) memoText = it },
+                    onValueChange = { if (it.length <= 27) memoText = it },
                     textStyle = AppType.caption.copy(color = AppColors.textPrimary),
                     singleLine = true,
                     cursorBrush = androidx.compose.ui.graphics.SolidColor(AppColors.primary),
@@ -1662,6 +1693,8 @@ fun TaskDetailPanel(task: TaskModel, categories: List<String>,
                     .clickable {
                         if (exerciseMemo) {
                             showExercisePicker = true
+                        } else if (shoppingMemo) {
+                            showShoppingPicker = true
                         } else {
                             memoText = item.memo ?: ""
                             editingMemo = true
@@ -1672,13 +1705,24 @@ fun TaskDetailPanel(task: TaskModel, categories: List<String>,
             ) {
                 Text(
                     if (!item.memo.isNullOrBlank()) "· ${item.memo}" else "+메모",
-                    style = AppType.caption,
+                    style = AppType.caption, maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                     color = if (!item.memo.isNullOrBlank()) AppColors.textHint else AppColors.textHint.copy(alpha = 0.6f)
                 )
             }
         }
     }
 
+    if (showShoppingPicker) {
+        ShoppingMemoDialog(
+            initial = item.memo,
+            onDismiss = { showShoppingPicker = false },
+            onSave = { memo ->
+                showShoppingPicker = false
+                if (memo != (item.memo ?: "")) onMemoSave(item, memo.ifBlank { null })
+            }
+        )
+    }
     if (showExercisePicker) {
         ExerciseMemoDialog(
             initial = item.memo,
@@ -2324,6 +2368,83 @@ fun MemoEditorDialog(
                 scope.launch { discardAdds?.invoke() }
                 onDismiss()
             }) { Text("취소", color = AppColors.textHint) }
+        }
+    )
+}
+
+// ── 쇼핑목록 하위항목 메모 선택 다이얼로그 (주문일/배송일/구매처) → "주문 10.1·배송 10.3·쿠팡"
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ShoppingMemoDialog(initial: String?, onDismiss: () -> Unit, onSave: (String) -> Unit) {
+    val sm = com.done.app.util.ShoppingMemo
+    val vendors = sm.VENDORS
+    val parsed = remember { sm.parse(initial) }
+    val isoFmt = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd")
+    val thisYear = java.time.LocalDate.now().year
+    fun toIso(m: Int?, d: Int?): String =
+        if (m == null || d == null) "" else runCatching { java.time.LocalDate.of(thisYear, m, d).format(isoFmt) }.getOrDefault("")
+    val isNewMemo = initial.isNullOrBlank()
+    // 새 메모: 주문일 = 오늘, 배송일 = 2일 뒤 (기존 메모는 저장된 값 그대로)
+    var orderIso by remember { mutableStateOf(
+        if (isNewMemo) java.time.LocalDate.now().format(isoFmt) else toIso(parsed.orderMonth, parsed.orderDay)) }
+    var deliveryIso by remember { mutableStateOf(
+        if (isNewMemo) java.time.LocalDate.now().plusDays(2).format(isoFmt) else toIso(parsed.deliveryMonth, parsed.deliveryDay)) }
+    var vendor by remember { mutableStateOf(
+        if (parsed.vendor.isBlank()) "" else if (parsed.vendor in vendors) parsed.vendor else "직접입력") }
+    var customVendor by remember { mutableStateOf(
+        if (parsed.vendor.isNotBlank() && parsed.vendor !in vendors) parsed.vendor else "") }
+
+    fun build(): String {
+        val o = orderIso.takeIf { it.isNotBlank() }?.let { java.time.LocalDate.parse(it, isoFmt) }
+        val d = deliveryIso.takeIf { it.isNotBlank() }?.let { java.time.LocalDate.parse(it, isoFmt) }
+        return sm.format(com.done.app.util.ShoppingMemo.Parsed(
+            o?.monthValue, o?.dayOfMonth, d?.monthValue, d?.dayOfMonth,
+            if (vendor == "직접입력") customVendor.trim() else vendor))
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("주문 정보", style = AppType.title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.width(320.dp)) {
+                DatePickerField(orderIso, { orderIso = it }, label = "주문일", modifier = Modifier.fillMaxWidth())
+                DatePickerField(deliveryIso, { deliveryIso = it }, label = "배송일", modifier = Modifier.fillMaxWidth())
+                Text("구매처", style = AppType.label)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    vendors.forEach { v ->
+                        val sel = vendor == v
+                        Box(modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (sel) AppColors.primary else AppColors.surfaceElevated)
+                            .clickable { vendor = if (sel) "" else v }   // 다시 누르면 선택 해제
+                            .padding(horizontal = 10.dp, vertical = 5.dp)) {
+                            Text(v, style = AppType.caption, color = if (sel) Color.White else AppColors.textSecondary)
+                        }
+                    }
+                }
+                if (vendor == "직접입력") {
+                    OutlinedTextField(value = customVendor,
+                        onValueChange = { if (it.length <= 10) customVendor = it },
+                        placeholder = { Text("구매처 (최대 10자)", style = AppType.caption, color = AppColors.textHint) },
+                        modifier = Modifier.fillMaxWidth(), singleLine = true, textStyle = AppType.body,
+                        shape = RoundedCornerShape(6.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = AppColors.primary, unfocusedBorderColor = AppColors.border))
+                }
+                Text("미리보기: ${build().ifBlank { "(비어 있음)" }}", style = AppType.caption, color = AppColors.textHint)
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onSave(build()) },
+                colors = ButtonDefaults.buttonColors(containerColor = AppColors.primary)) {
+                Text("저장", color = Color.White)
+            }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = { onSave("") }) { Text("초기화", color = AppColors.danger) }
+                TextButton(onClick = onDismiss) { Text("취소") }
+            }
         }
     )
 }

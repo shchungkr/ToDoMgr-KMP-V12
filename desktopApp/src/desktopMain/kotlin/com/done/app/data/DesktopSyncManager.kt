@@ -19,6 +19,9 @@ class DesktopSyncManager(
     val attachmentRepo: DesktopAttachmentRepository? = null,
     private val repeatSettings: DesktopRepeatSettings? = null
 ) {
+    /** 휴지통 (설정되면 Dropbox JSON 의 trash / trash_removed 로 기기 간 동기화) */
+    var trashStore: TrashStore? = null
+
     internal val _syncState = MutableStateFlow(SyncState.IDLE)
     val syncState: StateFlow<SyncState> = _syncState
 
@@ -83,10 +86,17 @@ class DesktopSyncManager(
                         createdAt = a.createdAt
                     )
                 } else emptyList()
-            val ok = dropbox.uploadJson(dropbox.toJson(
+            trashStore?.purgeExpired()
+            val baseJson = dropbox.toJson(
                 tasks, cls, items, cats, deletedLogs, ddayList, allAttachments, memoList,
                 topKey = repeatSettings?.getTopKey() ?: "",
-                topUpdatedAt = repeatSettings?.getTopUpdatedAt() ?: 0L))
+                topUpdatedAt = repeatSettings?.getTopUpdatedAt() ?: 0L)
+            val outJson = trashStore?.let { ts ->
+                JSONObject(baseJson).apply {
+                    put("trash", ts.exportEntries()); put("trash_removed", ts.exportRemoved())
+                }.toString()
+            } ?: baseJson
+            val ok = dropbox.uploadJson(outJson)
             if (ok) {
                 val expiry = System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1000
                 db().deletedLogQueries.deleteOlderThan(expiry)
@@ -165,6 +175,9 @@ class DesktopSyncManager(
             }
         }
 
+        // ── 휴지통 (다른 기기에서 삭제한 항목 합치기)
+        trashStore?.mergeRemote(root.optJSONArray("trash"), root.optJSONArray("trash_removed"))
+
         // ── 삭제 로그 처리 먼저
         root.optJSONArray("deleted_ids")?.let { arr ->
             for (i in 0 until arr.length()) {
@@ -222,7 +235,8 @@ class DesktopSyncManager(
                     updatedAt     = remoteUpdatedAt,
                     completedAt   = o.optLong("completedAt", 0).takeIf { it != 0L },
                     startDate     = o.optString("startDate", "").takeIf { it.isNotBlank() },
-                    isLocked      = o.optBoolean("isLocked", false)
+                    isLocked      = o.optBoolean("isLocked", false),
+                    googleEventId = o.optString("googleEventId", "").takeIf { it.isNotBlank() }
                 )
                 val local = taskRepo.getById(remoteId)
                 when {
@@ -256,7 +270,8 @@ class DesktopSyncManager(
                     updatedAt     = remoteUpdatedAt,
                     completedAt   = o.optLong("completedAt", 0).takeIf { it != 0L },
                     startDate     = o.optString("startDate", "").takeIf { it.isNotBlank() },
-                    isLocked      = o.optBoolean("isLocked", false)
+                    isLocked      = o.optBoolean("isLocked", false),
+                    repeatNextWeek = o.optBoolean("repeatNextWeek", false)
                 )
                 val local = checklistRepo.getById(remoteId)
                 when {

@@ -174,6 +174,7 @@ class DesktopDropboxService(private val tokenFile: File) {
             put("repeatGroupId", t.repeatGroupId ?: JSONObject.NULL)
             t.completedAt?.let { put("completedAt", it) }
             t.startDate?.let { put("startDate", it) }
+            t.googleEventId?.let { put("googleEventId", it) }
         }}))
         put("checklists", JSONArray(checklists.map { c -> JSONObject().apply {
             put("id", c.id); put("title", c.title); put("note", c.note)
@@ -181,6 +182,7 @@ class DesktopDropboxService(private val tokenFile: File) {
             put("repeat", c.repeat.name); put("isDone", c.isDone); put("createdAt", c.createdAt)
             put("updatedAt", c.updatedAt)
             put("isLocked", c.isLocked)
+            put("repeatNextWeek", c.repeatNextWeek)
             put("repeatGroupId", c.repeatGroupId ?: JSONObject.NULL)
             c.completedAt?.let { put("completedAt", it) }
             c.startDate?.let { put("startDate", it) }

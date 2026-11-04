@@ -218,6 +218,9 @@ fun SettingsScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
             }
         }
 
+        // ── 구글 캘린더
+        GoogleCalendarSettings()
+
         // ── 카테고리
         SettingsSection("CATEGORIES") {
             if (categories.isNotEmpty()) {
@@ -375,7 +378,7 @@ fun SettingsScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
 
         // ── 앱 정보
         SettingsSection("ABOUT") {
-            Text("ToDoMgr  v4.1", style = AppType.body, fontWeight = FontWeight.Medium)
+            Text("ToDoMgr  v${System.getProperty("todomgr.version") ?: "dev"}", style = AppType.body, fontWeight = FontWeight.Medium)
             Text("by shchung", style = AppType.caption, color = AppColors.textSecondary)
             Text("Kotlin Multiplatform + Compose Desktop", style = AppType.caption, color = AppColors.textHint)
         }
@@ -417,6 +420,7 @@ fun ViewRangeSection(rs: RepeatSettingsStore, vm: HomeViewModel) {
             Spacer(Modifier.height(2.dp))
             listOf(
                 "prev_next" to "전월1일-익월말  (전달 1일 ~ 다음달 말일 + 마감 없는 항목)",
+                "this_year" to "올해만 (${java.time.LocalDate.now().year}년)  (1월 1일 ~ 12월 31일 + 마감 없는 항목)",
                 "all"   to "전체  (마감일과 무관하게 모두 표시)"
             ).forEach { (key, label) ->
                 Row(modifier = Modifier.fillMaxWidth()
@@ -593,6 +597,80 @@ fun SettingsSection(title: String, content: @Composable ColumnScope.() -> Unit) 
             elevation = CardDefaults.cardElevation(0.dp),
             border = CardDefaults.outlinedCardBorder()) {
             Column(modifier = Modifier.padding(14.dp), content = content)
+        }
+    }
+}
+
+
+@Composable
+fun GoogleCalendarSettings() {
+    val gcal = remember { com.done.app.data.GoogleCalendar.service }
+    val scope = rememberCoroutineScope()
+    var clientId     by remember { mutableStateOf(gcal.clientId) }
+    var clientSecret by remember { mutableStateOf(gcal.clientSecret) }
+    var calendarId   by remember { mutableStateOf(gcal.calendarId) }
+    var connected    by remember { mutableStateOf(gcal.isConnected) }
+    var busy         by remember { mutableStateOf(false) }
+    var message      by remember { mutableStateOf("") }
+    var authUrl      by remember { mutableStateOf("") }
+
+    fun saveFields() { gcal.clientId = clientId; gcal.clientSecret = clientSecret; gcal.calendarId = calendarId }
+
+    SettingsSection("구글 캘린더") {
+        if (connected) {
+            Text("연결됨 · 할일 패널의 '구글 캘린더에 등록'으로 일정을 만들고 수정해요.",
+                style = AppType.body, color = AppColors.textSecondary)
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(value = calendarId, onValueChange = { calendarId = it; gcal.calendarId = it },
+                label = { Text("캘린더 ID (기본: primary)", style = AppType.caption) },
+                singleLine = true, textStyle = AppType.body, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(onClick = { gcal.disconnect(); connected = false; message = "연결을 해제했어요" },
+                modifier = Modifier.height(32.dp), shape = RoundedCornerShape(6.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp)) {
+                Text("연결 해제", style = AppType.caption)
+            }
+        } else {
+            Text("구글 Cloud 콘솔에서 만든 '데스크톱 앱' OAuth 클라이언트를 입력한 뒤 연결하세요.",
+                style = AppType.body, color = AppColors.textSecondary)
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(value = clientId, onValueChange = { clientId = it },
+                label = { Text("클라이언트 ID", style = AppType.caption) },
+                singleLine = true, textStyle = AppType.body, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(6.dp))
+            OutlinedTextField(value = clientSecret, onValueChange = { clientSecret = it },
+                label = { Text("클라이언트 보안 비밀", style = AppType.caption) },
+                singleLine = true, textStyle = AppType.body,
+                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(6.dp))
+            OutlinedTextField(value = calendarId, onValueChange = { calendarId = it },
+                label = { Text("캘린더 ID (기본: primary)", style = AppType.caption) },
+                singleLine = true, textStyle = AppType.body, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(8.dp))
+            Button(onClick = {
+                saveFields(); busy = true; message = "브라우저에서 구글 로그인을 완료해주세요…"
+                scope.launch {
+                    val err = gcal.connect { authUrl = it }
+                    busy = false
+                    connected = gcal.isConnected
+                    message = err ?: "연결됐어요"
+                    if (err == null) authUrl = ""
+                }
+            }, enabled = !busy && clientId.isNotBlank() && clientSecret.isNotBlank(),
+                modifier = Modifier.height(32.dp), shape = RoundedCornerShape(6.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp)) {
+                Text(if (busy) "연결 중…" else "구글 계정 연결", style = AppType.caption, color = Color.White)
+            }
+        }
+        if (message.isNotEmpty())
+            Text(message, style = AppType.caption, color = AppColors.primary, modifier = Modifier.padding(top = 6.dp))
+        if (authUrl.isNotEmpty() && !connected) {
+            TextButton(onClick = {
+                java.awt.Toolkit.getDefaultToolkit().systemClipboard
+                    .setContents(java.awt.datatransfer.StringSelection(authUrl), null)
+                message = "로그인 주소를 복사했어요. 브라우저에 붙여 넣어 열어주세요"
+            }) { Text("로그인 주소 복사", style = AppType.caption) }
         }
     }
 }
