@@ -110,6 +110,9 @@ private fun runApp(appDir: File) = application {
         } catch (_: Exception) { }
         try { driver.execute(null, "ALTER TABLE checklists ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)
         } catch (_: Exception) { }
+        // googleEventId 컬럼 추가 (구글 캘린더 연동) — .sq 선언 순서상 맨 끝이므로 ALTER와 일치
+        try { driver.execute(null, "ALTER TABLE tasks ADD COLUMN googleEventId TEXT", 0)
+        } catch (_: Exception) { }
         try { driver.execute(null, "ALTER TABLE ddays ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)
         } catch (_: Exception) { }
         try { driver.execute(null, "ALTER TABLE memos ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)
@@ -158,6 +161,11 @@ private fun runApp(appDir: File) = application {
                 driver.execute(null, "ALTER TABLE checklists_new RENAME TO checklists", 0)
                 driver.execute(null, "PRAGMA foreign_keys=ON", 0)
             }
+        } catch (_: Exception) { }
+
+        // repeatNextWeek 컬럼 추가 (주간운동 차주반복) — .sq 선언 순서상 맨 끝이므로 ALTER와 일치
+        // (위 물리 순서 정규화 이후에 실행해야 재구성 테이블에도 안전)
+        try { driver.execute(null, "ALTER TABLE checklists ADD COLUMN repeatNextWeek INTEGER NOT NULL DEFAULT 0", 0)
         } catch (_: Exception) { }
 
         // memo 컬럼 추가 (하위항목 짧은 메모)
@@ -209,12 +217,16 @@ private fun runApp(appDir: File) = application {
     val memoRepo       = DesktopMemoRepository(db)
     val categoryRepo   = DesktopCategoryRepository(db)
     val vm             = HomeViewModel(taskRepo, checklistRepo, ddayRepo, categoryRepo, repeatSettings, memoRepo = memoRepo)
+    // 휴지통: 삭제한 항목을 30일 보관 (이 기기에만 저장)
+    val trashStore     = com.done.app.data.TrashStore(File(appDir, "trash.json"), taskRepo, checklistRepo, ddayRepo, memoRepo)
+    vm.trashSink       = trashStore
 
     val tokenFile      = File(appDir, "dropbox_token.txt")
     val attachDir      = File(appDir, "attachments").also { it.mkdirs() }
     val dropbox        = DesktopDropboxService(tokenFile)
     val attachmentRepo = DesktopAttachmentRepository(db, attachDir)
     val syncManager    = DesktopSyncManager(dropbox, taskRepo, checklistRepo, categoryRepo, ddayRepo, memoRepo, attachmentRepo, repeatSettings)
+    syncManager.trashStore = trashStore
 
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -276,6 +288,7 @@ private fun runApp(appDir: File) = application {
         }
         window.minimumSize = Dimension(minW, minH)
         App(vm, categoryRepo, syncManager, repeatSettings, attachmentRepo,
-            taskRepo = taskRepo, checklistRepo = checklistRepo, ddayRepo = ddayRepo, memoRepo = memoRepo)
+            taskRepo = taskRepo, checklistRepo = checklistRepo, ddayRepo = ddayRepo, memoRepo = memoRepo,
+            trashStore = trashStore)
     }
 }
