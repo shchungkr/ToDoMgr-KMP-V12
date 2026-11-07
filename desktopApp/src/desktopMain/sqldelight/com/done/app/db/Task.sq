@@ -14,7 +14,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     updatedAt INTEGER NOT NULL DEFAULT 0,
     completedAt INTEGER,
     startDate TEXT,
-    isLocked INTEGER NOT NULL DEFAULT 0
+    isLocked INTEGER NOT NULL DEFAULT 0,
+    googleEventId TEXT
 );
 
 selectAll:
@@ -27,12 +28,12 @@ selectByGroupId:
 SELECT * FROM tasks WHERE repeatGroupId = ? AND id != ?;
 
 insert:
-INSERT OR REPLACE INTO tasks (id, title, note, dueDate, dueTime, category, repeat, repeatDays, repeatEndDate, isDone, createdAt, repeatGroupId, updatedAt, completedAt, startDate, isLocked)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);
+INSERT OR REPLACE INTO tasks (id, title, note, dueDate, dueTime, category, repeat, repeatDays, repeatEndDate, isDone, createdAt, repeatGroupId, updatedAt, completedAt, startDate, isLocked, googleEventId)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);
 
 update:
 UPDATE tasks SET title=?, note=?, dueDate=?, dueTime=?, category=?,
-    repeat=?, repeatDays=?, repeatEndDate=?, isDone=?, repeatGroupId=?, updatedAt=?, completedAt=?, startDate=?, isLocked=? WHERE id=?;
+    repeat=?, repeatDays=?, repeatEndDate=?, isDone=?, repeatGroupId=?, updatedAt=?, completedAt=?, startDate=?, isLocked=?, googleEventId=? WHERE id=?;
 
 delete:
 DELETE FROM tasks WHERE id=?;

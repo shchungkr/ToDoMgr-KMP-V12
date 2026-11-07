@@ -157,7 +157,7 @@ fun DDayPanel(
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             title = { Text("삭제 확인", style = AppType.title) },
-            text  = { Text("\"${title}\"을(를) 삭제할까요?\n삭제된 항목은 복구할 수 없습니다.", style = AppType.body) },
+            text  = { Text("\"${title}\"을(를) 삭제할까요?\n휴지통으로 이동하며 30일 안에 복구할 수 있어요.", style = AppType.body) },
             confirmButton = {
                 Button(onClick = { showDeleteConfirm = false; onDelete?.invoke(dday!!) },
                     colors = ButtonDefaults.buttonColors(containerColor = AppColors.danger)) {
