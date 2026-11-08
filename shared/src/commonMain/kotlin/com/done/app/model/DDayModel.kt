@@ -10,8 +10,33 @@ data class DDayModel(
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
     val completedAt: Long? = null,
-    val isLocked: Boolean = false
+    val isLocked: Boolean = false,
+    // ── 일정(이벤트) 전용: isEvent=true 면 dday 는 "마지막 날"(종료일, 없으면 시작일), startDate 는 시작일
+    val isEvent: Boolean = false,
+    val startDate: String? = null,       // yyyy-MM-dd (일정 시작일)
+    val startTime: String? = null,       // HH:mm (null 이면 종일)
+    val endTime: String? = null,         // HH:mm
+    val googleEventId: String? = null
 ) {
+    /** 일정: 시작일 (없으면 dday) */
+    val eventStart: String get() = startDate?.takeIf { it.isNotBlank() } ?: dday
+
+    /** 일정 날짜/시간 표시 — 예) "11.8(일) 14:00 ~ 15:00", "11.8(일) ~ 11.10(화) 종일" */
+    fun eventWhenText(): String {
+        fun lbl(d: String) = runCatching {
+            val ld = java.time.LocalDate.parse(d)
+            "${ld.monthValue}.${ld.dayOfMonth}(${"월화수목금토일"[ld.dayOfWeek.value - 1]})"
+        }.getOrDefault(d)
+        val s = lbl(eventStart); val same = dday == eventStart
+        return if (startTime.isNullOrBlank()) {
+            if (same) "$s 종일" else "$s ~ ${lbl(dday)} 종일"
+        } else {
+            val et = endTime?.takeIf { it.isNotBlank() }
+            if (same) "$s $startTime" + (if (et != null) " ~ $et" else "")
+            else "$s $startTime ~ ${lbl(dday)}" + (if (et != null) " $et" else "")
+        }
+    }
+
     /** D-N 라벨 계산 */
     fun dDayLabel(): String = try {
         val fmt  = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd")

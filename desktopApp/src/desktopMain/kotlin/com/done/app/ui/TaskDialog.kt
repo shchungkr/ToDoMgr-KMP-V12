@@ -185,7 +185,7 @@ fun TimePickerField(value: String, onValueChange: (String) -> Unit,
     var hour   by remember { mutableStateOf(value.takeIf { it.isNotBlank() }?.split(":")?.get(0)?.toIntOrNull() ?: 9) }
     var minute by remember { mutableStateOf(value.takeIf { it.isNotBlank() }?.split(":")?.getOrNull(1)?.toIntOrNull() ?: 0) }
 
-    FormField("알림시간", modifier = modifier) {
+    FormField("시간", modifier = modifier) {
         Row(modifier = Modifier.fillMaxWidth()
             .background(AppColors.surface, RoundedCornerShape(6.dp))
             .clickable { if (!showPicker) { showPicker = true; onPickerOpen() } else showPicker = false }.height(36.dp),

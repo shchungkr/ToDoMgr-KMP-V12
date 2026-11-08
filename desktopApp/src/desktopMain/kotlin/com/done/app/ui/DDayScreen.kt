@@ -25,6 +25,58 @@ import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 
 // ── DDayRow (목록 행) ─────────────────────────────────────────────
+/** 일정 행: 할일과 같은 형식. 체크박스는 선택 불가이며 종료일이 지나면 자동으로 체크 */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun EventRow(
+    ev: DDayModel,
+    isSelected: Boolean,
+    categories: List<String>,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    val today = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
+    val isPast = ev.isDone || ev.dday < today
+    val bg = if (isSelected) AppColors.selectedBg else Color.Transparent
+    val catClr = ev.category?.let { catColor(categories, it) }
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)
+            .clip(RoundedCornerShape(10.dp)).background(bg)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (catClr != null) {
+            Box(Modifier.width(3.dp).height(28.dp).background(catClr, RoundedCornerShape(2.dp)))
+            Spacer(Modifier.width(8.dp))
+        } else Spacer(Modifier.width(11.dp))
+
+        CircleCheckbox(checked = isPast, onCheckedChange = {}, enabled = false)
+        Spacer(Modifier.width(12.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (ev.isLocked) Text("🔒 ", style = AppType.body, color = AppColors.textHint)
+                Text(ev.title, style = AppType.body,
+                    color = if (isPast) AppColors.textDone else AppColors.textPrimary,
+                    textDecoration = if (isPast) TextDecoration.LineThrough else null, maxLines = 1)
+            }
+            Spacer(Modifier.height(3.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (!ev.category.isNullOrBlank() && catClr != null) {
+                    Text(ev.category!!, style = AppType.badge.copy(fontSize = 10.sp), color = catClr)
+                }
+                Text(ev.eventWhenText(), style = AppType.badge, color = AppColors.textHint, maxLines = 1)
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        Box(Modifier.background(AppColors.accentLight, RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 3.dp)) {
+            Text("일정", style = AppType.label.copy(fontSize = 9.sp), color = AppColors.accent)
+        }
+        Spacer(Modifier.width(8.dp))
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DDayRow(
@@ -35,11 +87,21 @@ fun DDayRow(
     onLongClick: () -> Unit,
     onEdit: () -> Unit = {}
 ) {
+    if (dday.isEvent) {
+        EventRow(dday, isSelected, categories, onClick, onLongClick)
+        return
+    }
     val today = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
     val isPast = dday.isDone || dday.dday < today
-    val label = if (isPast) "완료" else dday.dDayLabel()
+    // 일정: D-N 대신 시작 시각(또는 "종일")을 보여 주고, 끝나면 "완료"
+    val label = when {
+        isPast -> "완료"
+        dday.isEvent -> dday.startTime?.takeIf { it.isNotBlank() } ?: "종일"
+        else -> dday.dDayLabel()
+    }
     val labelColor = when {
         isPast             -> AppColors.textHint
+        dday.isEvent       -> AppColors.accent
         label == "D-0"     -> Color(0xFFC62828)
         label.startsWith("D-") -> AppColors.accent
         else               -> Color(0xFFC62828)
@@ -95,7 +157,7 @@ fun DDayRow(
         // 날짜 칩 (우측, 지난 경우 "지남")
         val dispFmt = DateTimeFormatter.ofPattern("yy/MM/dd")
         val dispDate = if (isPast) "지남" else runCatching {
-            LocalDate.parse(dday.dday, DateTimeFormatter.ofPattern("yyyy-MM-dd")).format(dispFmt)
+            LocalDate.parse(if (dday.isEvent) dday.eventStart else dday.dday, DateTimeFormatter.ofPattern("yyyy-MM-dd")).format(dispFmt)
         }.getOrDefault(dday.dday)
         Box(
             modifier = Modifier
@@ -234,10 +296,11 @@ fun DDayDetailPanel(
     onEdit: () -> Unit
 ) {
     val today = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
-    val label = dday.dDayLabel()
+    val label = if (dday.isEvent) "일정" else dday.dDayLabel()
     val isPast = dday.dday < today
     val labelColor = when {
         isPast             -> AppColors.textHint
+        dday.isEvent       -> AppColors.accent
         label == "D-0"     -> Color(0xFFC62828)
         label.startsWith("D-") -> AppColors.accent
         else               -> Color(0xFFC62828)
@@ -275,8 +338,12 @@ fun DDayDetailPanel(
                         fontSize = 13.sp), color = labelColor)
                 }
                 Spacer(Modifier.width(10.dp))
-                Text("D-Day  ", style = AppType.caption, color = AppColors.textHint)
-                Text(dispDate, style = AppType.body, color = AppColors.textSecondary)
+                if (dday.isEvent) {
+                    Text(dday.eventWhenText(), style = AppType.body, color = AppColors.textSecondary)
+                } else {
+                    Text("D-Day  ", style = AppType.caption, color = AppColors.textHint)
+                    Text(dispDate, style = AppType.body, color = AppColors.textSecondary)
+                }
             }
 
             // 완료일 (날짜 지난 경우)
