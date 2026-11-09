@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class DesktopDDayRepository(private val db: com.done.app.db.AppDatabase) : DDayRepository {
@@ -23,6 +24,8 @@ class DesktopDDayRepository(private val db: com.done.app.db.AppDatabase) : DDayR
         category = r.category, isDone = r.isDone != 0L,
         createdAt = r.createdAt, updatedAt = r.updatedAt, completedAt = r.completedAt,
         isLocked = r.isLocked != 0L,
+        isEvent = r.isEvent != 0L, startDate = r.startDate, startTime = r.startTime,
+        endTime = r.endTime, googleEventId = r.googleEventId
     )
 
     override fun getAllFlow(): Flow<List<DDayModel>> = _flow
@@ -39,7 +42,8 @@ class DesktopDDayRepository(private val db: com.done.app.db.AppDatabase) : DDayR
         db.dDayQueries.insert(
             d.id, d.title, d.note, d.dday, d.category,
             if (d.isDone) 1L else 0L, d.createdAt, d.updatedAt, d.completedAt,
-            if (d.isLocked) 1L else 0L
+            if (d.isLocked) 1L else 0L,
+            if (d.isEvent) 1L else 0L, d.startDate, d.startTime, d.endTime, d.googleEventId
         )
         refresh()
     }
@@ -49,7 +53,8 @@ class DesktopDDayRepository(private val db: com.done.app.db.AppDatabase) : DDayR
         db.dDayQueries.update(
             d.title, d.note, d.dday, d.category,
             if (d.isDone) 1L else 0L, now, d.completedAt,
-            if (d.isLocked) 1L else 0L, d.id
+            if (d.isLocked) 1L else 0L,
+            if (d.isEvent) 1L else 0L, d.startDate, d.startTime, d.endTime, d.googleEventId, d.id
         )
         refresh()
     }
@@ -58,12 +63,21 @@ class DesktopDDayRepository(private val db: com.done.app.db.AppDatabase) : DDayR
         db.dDayQueries.insert(
             d.id, d.title, d.note, d.dday, d.category,
             if (d.isDone) 1L else 0L, d.createdAt, d.updatedAt, d.completedAt,
-            if (d.isLocked) 1L else 0L
+            if (d.isLocked) 1L else 0L,
+            if (d.isEvent) 1L else 0L, d.startDate, d.startTime, d.endTime, d.googleEventId
         )
         refresh()
     }
 
+    /** 일정이면 구글 캘린더 일정도 함께 삭제 (실패해도 삭제는 진행) */
+    private fun deleteCalendarEvent(d: DDayModel) {
+        val gid = d.googleEventId ?: return
+        if (!d.isEvent || !GoogleCalendar.service.isConnected) return
+        kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch { GoogleCalendar.service.deleteEvent(gid) }
+    }
+
     override suspend fun delete(d: DDayModel) = withContext(Dispatchers.IO) {
+        deleteCalendarEvent(d)
         db.dDayQueries.deleteById(d.id)
         db.deletedLogQueries.insertLog(d.id, "dday", System.currentTimeMillis())
         refresh()
@@ -71,6 +85,7 @@ class DesktopDDayRepository(private val db: com.done.app.db.AppDatabase) : DDayR
 
     override suspend fun deleteByIds(ids: List<Long>) = withContext(Dispatchers.IO) {
         ids.forEach {
+            db.dDayQueries.selectById(it).executeAsOneOrNull()?.let { r -> deleteCalendarEvent(mapRow(r)) }
             db.dDayQueries.deleteById(it)
             db.deletedLogQueries.insertLog(it, "dday", System.currentTimeMillis())
         }

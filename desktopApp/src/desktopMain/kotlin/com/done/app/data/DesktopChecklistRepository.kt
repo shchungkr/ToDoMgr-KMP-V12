@@ -23,12 +23,12 @@ class DesktopChecklistRepository(
     private fun mapCl(id: Long, title: String, note: String, dueDate: String?, category: String?,
                       repeat: String, isDone: Long, createdAt: Long, repeatGroupId: Long?,
                       updatedAt: Long = 0L, completedAt: Long? = null, startDate: String? = null,
-                      isLocked: Long = 0L) =
+                      isLocked: Long = 0L, repeatNextWeek: Long = 0L) =
         ChecklistModel(id = id, title = title, note = note, dueDate = dueDate, category = category,
             repeat = runCatching { RepeatType.valueOf(repeat) }.getOrDefault(RepeatType.NONE),
             isDone = isDone != 0L, createdAt = createdAt, repeatGroupId = repeatGroupId,
             updatedAt = updatedAt, completedAt = completedAt, startDate = startDate,
-            isLocked = isLocked != 0L)
+            isLocked = isLocked != 0L, repeatNextWeek = repeatNextWeek != 0L)
 
     private fun mapItem(id: Long, checklistId: Long, title: String, isDone: Long, itemOrder: Long, memo: String?) =
         ChecklistItemModel(id = id, checklistId = checklistId, title = title,
@@ -38,27 +38,27 @@ class DesktopChecklistRepository(
     override fun getAllFlow(): Flow<List<ChecklistModel>> =
         db.checklistQueries.selectAllChecklists().asFlow().mapToList(Dispatchers.IO).map { rows ->
             rows.map { mapCl(it.id, it.title, it.note, it.dueDate, it.category,
-                it.repeat, it.isDone, it.createdAt, it.repeatGroupId, it.updatedAt, it.completedAt, it.startDate, it.isLocked) }
+                it.repeat, it.isDone, it.createdAt, it.repeatGroupId, it.updatedAt, it.completedAt, it.startDate, it.isLocked, it.repeatNextWeek) }
         }
 
     override suspend fun getById(id: Long): ChecklistModel? = withContext(Dispatchers.IO) {
         db.checklistQueries.selectChecklistById(id).executeAsOneOrNull()
             ?.let { mapCl(it.id, it.title, it.note, it.dueDate, it.category,
-                it.repeat, it.isDone, it.createdAt, it.repeatGroupId, it.updatedAt, it.completedAt, it.startDate, it.isLocked) }
+                it.repeat, it.isDone, it.createdAt, it.repeatGroupId, it.updatedAt, it.completedAt, it.startDate, it.isLocked, it.repeatNextWeek) }
     }
 
     override suspend fun getByGroupId(groupId: Long, excludeId: Long): List<ChecklistModel> =
         withContext(Dispatchers.IO) {
             db.checklistQueries.selectByGroupId(groupId, excludeId).executeAsList()
                 .map { mapCl(it.id, it.title, it.note, it.dueDate, it.category,
-                    it.repeat, it.isDone, it.createdAt, it.repeatGroupId, it.updatedAt, it.completedAt, it.startDate, it.isLocked) }
+                    it.repeat, it.isDone, it.createdAt, it.repeatGroupId, it.updatedAt, it.completedAt, it.startDate, it.isLocked, it.repeatNextWeek) }
         }
 
     override suspend fun insert(cl: ChecklistModel) = withContext(Dispatchers.IO) {
         db.checklistQueries.insertChecklist(
             cl.id, cl.title, cl.note, cl.dueDate, cl.category, cl.repeat.name,
             if (cl.isDone) 1L else 0L, cl.createdAt, cl.repeatGroupId, cl.updatedAt, cl.completedAt, cl.startDate,
-            if (cl.isLocked) 1L else 0L)
+            if (cl.isLocked) 1L else 0L, if (cl.repeatNextWeek) 1L else 0L)
     }
 
     override suspend fun update(cl: ChecklistModel) = withContext(Dispatchers.IO) {
@@ -66,14 +66,14 @@ class DesktopChecklistRepository(
         db.checklistQueries.updateChecklist(
             cl.title, cl.note, cl.dueDate, cl.category, cl.repeat.name,
             if (cl.isDone) 1L else 0L, cl.repeatGroupId, now, cl.completedAt, cl.startDate,
-            if (cl.isLocked) 1L else 0L, cl.id)
+            if (cl.isLocked) 1L else 0L, if (cl.repeatNextWeek) 1L else 0L, cl.id)
     }
 
     override suspend fun updateRaw(cl: ChecklistModel) = withContext(Dispatchers.IO) {
         db.checklistQueries.updateChecklist(
             cl.title, cl.note, cl.dueDate, cl.category, cl.repeat.name,
             if (cl.isDone) 1L else 0L, cl.repeatGroupId, cl.updatedAt, cl.completedAt, cl.startDate,
-            if (cl.isLocked) 1L else 0L, cl.id)
+            if (cl.isLocked) 1L else 0L, if (cl.repeatNextWeek) 1L else 0L, cl.id)
     }
 
     override suspend fun delete(cl: ChecklistModel) = withContext(Dispatchers.IO) {
@@ -90,6 +90,39 @@ class DesktopChecklistRepository(
         val newDone = !cl.isDone
         update(cl.copy(isDone = newDone, updatedAt = now,
             completedAt = if (newDone) now else null))
+        if (newDone && cl.repeatNextWeek) createNextWeek(cl)
+    }
+
+    /**
+     * 주간운동 차주반복: 완료된 체크리스트의 바로 다음 주(월~일) 체크리스트를 빈 항목 3개로 생성.
+     * 이미 같은 제목·같은 시작일의 체크리스트가 있으면 만들지 않는다(완료 해제 후 재완료 시 중복 방지).
+     */
+    private suspend fun createNextWeek(cl: ChecklistModel) {
+        val fmt = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd")
+        val start = cl.startDate?.let { runCatching { java.time.LocalDate.parse(it) }.getOrNull() }
+        val due   = cl.dueDate?.let { runCatching { java.time.LocalDate.parse(it) }.getOrNull() }
+        val nextStart = (start ?: due?.minusDays(6))?.plusDays(7) ?: return
+        val nextDue   = (due ?: start?.plusDays(6))?.plusDays(7) ?: return
+        val nextStartS = nextStart.format(fmt)
+        // 같은 제목의 체크리스트가 다음 주(월~일)에 이미 있으면 만들지 않음 (시작일이 조금 달라도 같은 주면 중복)
+        val nextMon = nextStart.minusDays((nextStart.dayOfWeek.value - 1).toLong())
+        val nextSun = nextMon.plusDays(6)
+        if (getAll().any { other ->
+                (other.title == cl.title || (com.done.app.util.WeeklyExerciseCalc.isWeeklyExercise(other.title) &&
+                    com.done.app.util.WeeklyExerciseCalc.isWeeklyExercise(cl.title))) &&
+                (other.startDate ?: other.dueDate)
+                    ?.let { runCatching { java.time.LocalDate.parse(it) }.getOrNull() }
+                    ?.let { d -> !d.isBefore(nextMon) && !d.isAfter(nextSun) } == true
+            }) return
+        val nextTitle = if (com.done.app.util.WeeklyExerciseCalc.isWeeklyExercise(cl.title)) com.done.app.util.WeeklyExerciseCalc.exerciseTitle(nextMon) else cl.title
+        var newId = System.currentTimeMillis()
+        while (getById(newId) != null) newId++
+        insert(cl.copy(id = newId, title = nextTitle, startDate = nextStartS, dueDate = nextDue.format(fmt),
+            isDone = false, completedAt = null, createdAt = newId, updatedAt = newId,
+            repeatGroupId = null, isLocked = false, repeatNextWeek = true))
+        listOf("1", "2", "3").forEachIndexed { idx, t ->
+            insertItem(ChecklistItemModel(checklistId = newId, title = t, memo = null, order = idx))
+        }
     }
 
     // ── 반복 그룹 전체 삭제
@@ -269,7 +302,7 @@ class DesktopChecklistRepository(
             db.checklistQueries.updateChecklist(
                 cl.title, cl.note, cl.dueDate, cl.category, cl.repeat.name,
                 if (cl.isDone) 1L else 0L, cl.repeatGroupId, now, cl.completedAt, cl.startDate,
-                if (cl.isLocked) 1L else 0L, cl.id)
+                if (cl.isLocked) 1L else 0L, if (cl.repeatNextWeek) 1L else 0L, cl.id)
         }
         // 같은 그룹의 다른 회차에서 같은 순서(order)의 항목 "제목" 동기화
         // (제목이 실제로 바뀐 경우에만 — 완료 토글/메모 갱신은 회차별 상태라 전파하지 않음)
@@ -291,7 +324,7 @@ class DesktopChecklistRepository(
     suspend fun getAll(): List<ChecklistModel> = withContext(Dispatchers.IO) {
         db.checklistQueries.selectAllChecklists().executeAsList()
             .map { mapCl(it.id, it.title, it.note, it.dueDate, it.category,
-                it.repeat, it.isDone, it.createdAt, it.repeatGroupId, it.updatedAt, it.completedAt, it.startDate, it.isLocked) }
+                it.repeat, it.isDone, it.createdAt, it.repeatGroupId, it.updatedAt, it.completedAt, it.startDate, it.isLocked, it.repeatNextWeek) }
     }
 
     suspend fun upsert(cl: ChecklistModel) = insert(cl)
