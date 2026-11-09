@@ -110,6 +110,9 @@ private fun runApp(appDir: File) = application {
         } catch (_: Exception) { }
         try { driver.execute(null, "ALTER TABLE checklists ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)
         } catch (_: Exception) { }
+        // googleEventId 컬럼 추가 (구글 캘린더 연동) — .sq 선언 순서상 맨 끝이므로 ALTER와 일치
+        try { driver.execute(null, "ALTER TABLE tasks ADD COLUMN googleEventId TEXT", 0)
+        } catch (_: Exception) { }
         try { driver.execute(null, "ALTER TABLE ddays ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)
         } catch (_: Exception) { }
         try { driver.execute(null, "ALTER TABLE memos ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)
@@ -160,6 +163,11 @@ private fun runApp(appDir: File) = application {
             }
         } catch (_: Exception) { }
 
+        // repeatNextWeek 컬럼 추가 (주간운동 차주반복) — .sq 선언 순서상 맨 끝이므로 ALTER와 일치
+        // (위 물리 순서 정규화 이후에 실행해야 재구성 테이블에도 안전)
+        try { driver.execute(null, "ALTER TABLE checklists ADD COLUMN repeatNextWeek INTEGER NOT NULL DEFAULT 0", 0)
+        } catch (_: Exception) { }
+
         // memo 컬럼 추가 (하위항목 짧은 메모)
         try { driver.execute(null, "ALTER TABLE checklist_items ADD COLUMN memo TEXT", 0)
         } catch (_: Exception) { }
@@ -188,6 +196,11 @@ private fun runApp(appDir: File) = application {
                 )
             """.trimIndent(), 0)
         } catch (_: Exception) { /* 이미 존재하면 무시 */ }
+        // ddays 일정 컬럼 추가 — .sq 선언 순서(맨 끝)와 일치
+        for (col in listOf("isEvent INTEGER NOT NULL DEFAULT 0", "startDate TEXT", "startTime TEXT",
+                           "endTime TEXT", "googleEventId TEXT")) {
+            try { driver.execute(null, "ALTER TABLE ddays ADD COLUMN $col", 0) } catch (_: Exception) { }
+        }
         // memos 테이블 생성
         try { driver.execute(null, """
             CREATE TABLE IF NOT EXISTS memos (
@@ -209,12 +222,27 @@ private fun runApp(appDir: File) = application {
     val memoRepo       = DesktopMemoRepository(db)
     val categoryRepo   = DesktopCategoryRepository(db)
     val vm             = HomeViewModel(taskRepo, checklistRepo, ddayRepo, categoryRepo, repeatSettings, memoRepo = memoRepo)
+    // 휴지통: 삭제한 항목을 30일 보관 (이 기기에만 저장)
+    val trashStore     = com.done.app.data.TrashStore(File(appDir, "trash.json"), taskRepo, checklistRepo, ddayRepo, memoRepo)
+    vm.trashSink       = trashStore
+    // 일정 → 구글 캘린더 반영 (연결돼 있을 때만). 성공하면 구글 일정 ID 를 일정에 기록
+    vm.eventCalendarPush = { d, onDone ->
+        val gcal = com.done.app.data.GoogleCalendar.service
+        if (gcal.isConnected) {
+            com.done.app.data.GoogleCalendar.appScope.launch {
+                gcal.upsertEvent(d).onSuccess { gid ->
+                    if (gid != d.googleEventId) { vm.linkDDayGoogleEvent(d.id, gid).join(); onDone() }
+                }
+            }
+        }
+    }
 
     val tokenFile      = File(appDir, "dropbox_token.txt")
     val attachDir      = File(appDir, "attachments").also { it.mkdirs() }
     val dropbox        = DesktopDropboxService(tokenFile)
     val attachmentRepo = DesktopAttachmentRepository(db, attachDir)
     val syncManager    = DesktopSyncManager(dropbox, taskRepo, checklistRepo, categoryRepo, ddayRepo, memoRepo, attachmentRepo, repeatSettings)
+    syncManager.trashStore = trashStore
 
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -231,6 +259,18 @@ private fun runApp(appDir: File) = application {
                 syncManager.syncToDropbox()
                 prefs.putBoolean("pending_upload", false)
             }
+        }
+    }
+
+    // 캘린더에 아직 못 올린 일정이 있으면 시작 후 재시도 (연결돼 있을 때만)
+    // (재연결 직후에도 반영되도록 5분마다 반복)
+    appScope.launch {
+        delay(5000L)
+        while (isActive) {
+            if (com.done.app.data.GoogleCalendar.service.isConnected)
+                ddayRepo.getAll().filter { it.isEvent && it.googleEventId == null }
+                    .forEach { d -> vm.pushEventToCalendar(d) { } }
+            delay(5 * 60 * 1000L)
         }
     }
 
@@ -276,6 +316,7 @@ private fun runApp(appDir: File) = application {
         }
         window.minimumSize = Dimension(minW, minH)
         App(vm, categoryRepo, syncManager, repeatSettings, attachmentRepo,
-            taskRepo = taskRepo, checklistRepo = checklistRepo, ddayRepo = ddayRepo, memoRepo = memoRepo)
+            taskRepo = taskRepo, checklistRepo = checklistRepo, ddayRepo = ddayRepo, memoRepo = memoRepo,
+            trashStore = trashStore)
     }
 }

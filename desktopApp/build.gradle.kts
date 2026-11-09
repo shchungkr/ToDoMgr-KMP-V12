@@ -8,11 +8,14 @@ plugins {
 }
 
 // 버전은 git tag에서 읽거나 기본값 사용
-val appVersion: String = System.getenv("APP_VERSION")
+val versionFromFile: String = rootProject.file("version.properties").takeIf { it.exists() }
+    ?.readLines()?.firstOrNull { it.startsWith("version=") }?.removePrefix("version=")?.trim()
+    ?: "1.0.0"
+val appVersion: String = System.getenv("APP_VERSION")?.takeIf { it.isNotBlank() }
     ?: (System.getenv("GITHUB_REF_NAME")
         ?.removePrefix("v")
         ?.takeIf { it.matches(Regex("""\d+\.\d+\.\d+""")) })
-    ?: "1.0.0"
+    ?: versionFromFile
 
 kotlin {
     jvmToolchain(17)
@@ -93,7 +96,8 @@ compose.desktop {
         jvmArgs(
             "-Xmx512m",
             "-Xms128m",
-            "-Dfile.encoding=UTF-8"
+            "-Dfile.encoding=UTF-8",
+            "-Dtodomgr.version=$appVersion"   // 앱 화면(About)에서 같은 버전 표시
         )
     }
 }
