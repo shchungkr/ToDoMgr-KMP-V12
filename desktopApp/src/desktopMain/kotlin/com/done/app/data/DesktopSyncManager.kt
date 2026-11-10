@@ -19,6 +19,9 @@ class DesktopSyncManager(
     val attachmentRepo: DesktopAttachmentRepository? = null,
     private val repeatSettings: DesktopRepeatSettings? = null
 ) {
+    /** 휴지통 (설정되면 Dropbox JSON 의 trash / trash_removed 로 기기 간 동기화) */
+    var trashStore: TrashStore? = null
+
     internal val _syncState = MutableStateFlow(SyncState.IDLE)
     val syncState: StateFlow<SyncState> = _syncState
 
@@ -83,10 +86,17 @@ class DesktopSyncManager(
                         createdAt = a.createdAt
                     )
                 } else emptyList()
-            val ok = dropbox.uploadJson(dropbox.toJson(
+            trashStore?.purgeExpired()
+            val baseJson = dropbox.toJson(
                 tasks, cls, items, cats, deletedLogs, ddayList, allAttachments, memoList,
                 topKey = repeatSettings?.getTopKey() ?: "",
-                topUpdatedAt = repeatSettings?.getTopUpdatedAt() ?: 0L))
+                topUpdatedAt = repeatSettings?.getTopUpdatedAt() ?: 0L)
+            val outJson = trashStore?.let { ts ->
+                JSONObject(baseJson).apply {
+                    put("trash", ts.exportEntries()); put("trash_removed", ts.exportRemoved())
+                }.toString()
+            } ?: baseJson
+            val ok = dropbox.uploadJson(outJson)
             if (ok) {
                 val expiry = System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1000
                 db().deletedLogQueries.deleteOlderThan(expiry)
@@ -155,15 +165,19 @@ class DesktopSyncManager(
             if (remoteCategories.isNotEmpty()) {
                 val localCategories = categoryRepo.getAll().map { it.name }.toSet()
                 val toDelete = localCategories - remoteCategories
-                toDelete.forEach { cat ->
-                    taskRepo.clearCategory(cat)
-                    checklistRepo.clearCategory(cat)
-                    ddayRepo.clearCategory(cat)
-                    memoRepo?.clearCategory(cat)
-                    categoryRepo.delete(cat)
+                if (toDelete.isNotEmpty()) {
+                    // 이 기기에서 아직 쓰는 카테고리는 지우지 않고 유지 (다음 업로드 때 목록에 다시 올라감)
+                    val used = (taskRepo.getAll().mapNotNull { it.category } +
+                        checklistRepo.getAll().mapNotNull { it.category } +
+                        ddayRepo.getAll().mapNotNull { it.category } +
+                        (memoRepo?.getAll() ?: emptyList()).mapNotNull { it.category }).toSet()
+                    toDelete.filter { it !in used }.forEach { cat -> categoryRepo.delete(cat) }
                 }
             }
         }
+
+        // ── 휴지통 (다른 기기에서 삭제한 항목 합치기)
+        trashStore?.mergeRemote(root.optJSONArray("trash"), root.optJSONArray("trash_removed"))
 
         // ── 삭제 로그 처리 먼저
         root.optJSONArray("deleted_ids")?.let { arr ->
@@ -222,7 +236,8 @@ class DesktopSyncManager(
                     updatedAt     = remoteUpdatedAt,
                     completedAt   = o.optLong("completedAt", 0).takeIf { it != 0L },
                     startDate     = o.optString("startDate", "").takeIf { it.isNotBlank() },
-                    isLocked      = o.optBoolean("isLocked", false)
+                    isLocked      = o.optBoolean("isLocked", false),
+                    googleEventId = o.optString("googleEventId", "").takeIf { it.isNotBlank() }
                 )
                 val local = taskRepo.getById(remoteId)
                 when {
@@ -256,7 +271,8 @@ class DesktopSyncManager(
                     updatedAt     = remoteUpdatedAt,
                     completedAt   = o.optLong("completedAt", 0).takeIf { it != 0L },
                     startDate     = o.optString("startDate", "").takeIf { it.isNotBlank() },
-                    isLocked      = o.optBoolean("isLocked", false)
+                    isLocked      = o.optBoolean("isLocked", false),
+                    repeatNextWeek = o.optBoolean("repeatNextWeek", false)
                 )
                 val local = checklistRepo.getById(remoteId)
                 when {
@@ -317,7 +333,12 @@ class DesktopSyncManager(
                     createdAt   = o.optLong("createdAt", System.currentTimeMillis()),
                     updatedAt   = remoteUpdatedAt,
                     completedAt = o.optLong("completedAt", 0).takeIf { it != 0L },
-                    isLocked    = o.optBoolean("isLocked", false)
+                    isLocked    = o.optBoolean("isLocked", false),
+                    isEvent     = o.optBoolean("isEvent", false),
+                    startDate   = o.optString("startDate", "").takeIf { it.isNotBlank() },
+                    startTime   = o.optString("startTime", "").takeIf { it.isNotBlank() },
+                    endTime     = o.optString("endTime", "").takeIf { it.isNotBlank() },
+                    googleEventId = o.optString("googleEventId", "").takeIf { it.isNotBlank() }
                 )
                 val local = ddayRepo.getById(remoteId)
                 when {
@@ -404,6 +425,26 @@ class DesktopSyncManager(
                 .values.filter { it.size > 1 }
                 .forEach { dups ->
                     dups.sortedBy { it.id }.drop(1).forEach { extra ->
+                        checklistRepo.delete(extra)   // 삭제로그 포함 → 동기화로 전파
+                    }
+                }
+            // 주간운동 차주반복이 두 기기에서 동시에 생성돼 같은 주에 겹친 경우: 아직 아무것도 기록하지 않은 빈 쪽만 정리
+            checklistRepo.getAll()
+                .filter { com.done.app.util.WeeklyExerciseCalc.isWeeklyExercise(it.title) && !it.isDone }
+                .groupBy { c ->
+                    (c.startDate ?: c.dueDate)
+                        ?.let { runCatching { java.time.LocalDate.parse(it) }.getOrNull() }
+                        ?.let { d -> d.minusDays((d.dayOfWeek.value - 1).toLong()) }
+                }
+                .filterKeys { it != null }
+                .values.filter { it.size > 1 }
+                .forEach { dups ->
+                    val empties = dups.filter { c ->
+                        checklistRepo.getItems(c.id).all { !it.isDone && it.memo.isNullOrBlank() }
+                    }
+                    // 기록이 있는 쪽이 있으면 빈 쪽을 모두 정리, 전부 비었으면 id가 가장 작은 것 하나만 남김
+                    val toDelete = if (empties.size < dups.size) empties else empties.sortedBy { it.id }.drop(1)
+                    toDelete.forEach { extra ->
                         checklistRepo.delete(extra)   // 삭제로그 포함 → 동기화로 전파
                     }
                 }

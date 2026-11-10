@@ -15,6 +15,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.*
 import com.done.app.model.*
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
@@ -32,6 +33,10 @@ fun TaskPanel(
     isExpanded: Boolean = false,
     onToggleExpand: () -> Unit = {},
     onSave: (TaskModel, List<String>, Boolean) -> Unit,
+    // 캘린더 반영 중에도 패널을 열어 두기 위한 저장(패널을 닫지 않음). 저장 작업을 반환한다.
+    onSaveKeepOpen: ((TaskModel, Boolean) -> kotlinx.coroutines.Job)? = null,
+    // 일정 ID 가 정해지면 할일에 기록
+    onEventLinked: ((Long, String?) -> Unit)? = null,
     panelWidth: Dp = 340.dp,
     onDelete: ((TaskModel, Boolean) -> Unit)? = null   // Boolean: 반복 전체 삭제 여부
 ) {
@@ -63,6 +68,35 @@ fun TaskPanel(
     var discardAttachAdds:   (suspend () -> Unit)? by remember { mutableStateOf(null) }
     val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
+
+    // ── 구글 캘린더 연동
+    val gcal = remember { com.done.app.data.GoogleCalendar.service }
+    val calConnected = false   // 할일의 캘린더 연동은 제거됨 (일정 화면에서만 연동)
+    var calOn    by remember(task?.id) { mutableStateOf(task?.googleEventId != null) }
+    var calError by remember(task?.id) { mutableStateOf<String?>(null) }
+    var calBusy  by remember(task?.id) { mutableStateOf(false) }
+    // 할일은 저장됐지만 캘린더 반영이 실패해 결과 확인 후 닫기를 기다리는 상태
+    var savedWithError by remember(task?.id) { mutableStateOf(false) }
+
+    // 현재 입력값으로 모델 생성 (googleEventId 는 기존 값 유지 — 아래 saveWithCalendar 에서 갱신)
+    fun buildModel(): TaskModel = TaskModel(
+        id = taskId, title = title.trim(), note = note.trim(),
+        dueDate   = if (hasRepeat) null else dueDate.takeIf { it.isNotBlank() },
+        dueTime   = if (hasRepeat) null else dueTime.takeIf { it.isNotBlank() },
+        startDate = startDate.takeIf { it.isNotBlank() },
+        category  = selCat, repeat = repeat, repeatEndDate = null,
+        isDone      = task?.isDone ?: false,
+        completedAt = task?.completedAt,
+        createdAt   = task?.createdAt ?: System.currentTimeMillis(),
+        isLocked    = task?.isLocked ?: false,
+        googleEventId = task?.googleEventId
+    )
+
+    // 저장 (할일의 캘린더 연동은 제거됨 — 일정 화면에서만 연동)
+    fun saveWithCalendar() {
+        onSave(buildModel(), emptyList(), releaseDetach)
+        scope.launch { commitAttachDeletes?.invoke(); onAttachmentChanged?.invoke() }
+    }
 
     Box(
         modifier = Modifier.fillMaxHeight().width(panelWidth).background(AppColors.surface)
@@ -146,7 +180,7 @@ fun TaskPanel(
 
 
 
-            // ── 마감일 + 알림시간 (같은 행)
+            // ── 마감일 + 시간 (같은 행)
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
@@ -162,7 +196,7 @@ fun TaskPanel(
                     )
                     if (dateErr) Text("시작이 마감보다 늦음", style = AppType.caption, color = AppColors.danger)
                 }
-                // 알림시간
+                // 시간
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     TimePickerField(
                         value = dueTime,
@@ -241,6 +275,25 @@ fun TaskPanel(
                 }
             }
 
+            // ── 구글 캘린더 (설정에서 연결된 경우에만, 반복 할일 제외)
+            if (calConnected && !hasRepeat) {
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("구글 캘린더에 등록", style = AppType.label)
+                        Text(if (task?.googleEventId != null) "등록됨 · 저장하면 일정도 함께 수정돼요"
+                             else "마감일(또는 시작날짜)이 일정 날짜가 돼요",
+                            style = AppType.caption, color = AppColors.textHint)
+                    }
+                    Switch(checked = calOn, onCheckedChange = { calOn = it; calError = null })
+                }
+                calError?.let { Text(it, style = AppType.caption, color = AppColors.danger) }
+            } else if (calConnected && hasRepeat && task?.googleEventId != null) {
+                Text("반복으로 바꾸면 기존 구글 캘린더 일정은 삭제돼요",
+                    style = AppType.caption, color = AppColors.textHint)
+                calError?.let { Text(it, style = AppType.caption, color = AppColors.danger) }
+            }
+
             // ── 첨부파일
             if (attachmentRepo != null) {
                 HorizontalDivider(color = AppColors.border)
@@ -259,33 +312,21 @@ fun TaskPanel(
             // ── 저장/취소
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 modifier = Modifier.fillMaxWidth()) {
-                TextButton(onClick = {
-                    scope.launch { discardAttachAdds?.invoke() }
-                    onDismiss()
-                }) { Text("취소", color = AppColors.textHint) }
-                Button(
+                if (!savedWithError) TextButton(
+                    enabled = !calBusy,
                     onClick = {
+                        scope.launch { discardAttachAdds?.invoke() }
+                        onDismiss()
+                    }) { Text("취소", color = AppColors.textHint) }
+                Button(
+                    enabled = !calBusy,
+                    onClick = {
+                        if (savedWithError) { onDismiss(); return@Button }
                         if (title.isBlank()) { titleErr = true; return@Button }
                         if (startDate.isNotBlank() && dueDate.isNotBlank() && startDate > dueDate) {
                             dateErr = true; return@Button
                         }
-                        val performSave: () -> Unit = {
-                            val wasDone = task?.isDone ?: false
-                            onSave(TaskModel(
-                                id = taskId, title = title.trim(), note = note.trim(),
-                                dueDate   = if (hasRepeat) null else dueDate.takeIf { it.isNotBlank() },
-                                dueTime   = if (hasRepeat) null else dueTime.takeIf { it.isNotBlank() },
-                                startDate = startDate.takeIf { it.isNotBlank() },
-                                category  = selCat, repeat = repeat, repeatEndDate = null,
-                                isDone      = wasDone,
-                                completedAt = task?.completedAt,
-                                createdAt   = task?.createdAt ?: System.currentTimeMillis()
-                            ), emptyList(), releaseDetach)
-                            scope.launch {
-                                commitAttachDeletes?.invoke()
-                                onAttachmentChanged?.invoke()
-                            }
-                        }
+                        val performSave: () -> Unit = { saveWithCalendar() }
                         // 주기 변경/일반→반복은 그룹 재생성 → 기존 첨부 유실 경고
                         val caseRegen = task != null && task.repeat != repeat && repeat != RepeatType.NONE
                         if (caseRegen && attachmentRepo != null) {
@@ -298,7 +339,7 @@ fun TaskPanel(
                     },
                     shape = RoundedCornerShape(6.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = AppColors.primary)
-                ) { Text(if (isNew) "추가" else "저장", color = Color.White) }
+                ) { Text(if (calBusy) "반영 중…" else if (savedWithError) "닫기" else if (isNew) "추가" else "저장", color = Color.White) }
             }
         }
 
@@ -318,8 +359,8 @@ fun TaskPanel(
             onDismissRequest = { showDeleteConfirm = false },
             title = { Text(if (isRepeatItem) "반복 할일 삭제" else "삭제 확인", style = AppType.title) },
             text  = { Text(
-                if (isRepeatItem) "\"$title\"은(는) 반복 할일입니다.\n삭제 범위를 선택하세요."
-                else "\"$title\"을(를) 삭제할까요?\n삭제된 항목은 복구할 수 없습니다.",
+                if (isRepeatItem) "\"$title\"은(는) 반복 할일입니다.\n삭제 범위를 선택하세요.\n휴지통으로 이동하며 30일 안에 복구할 수 있어요."
+                else "\"$title\"을(를) 삭제할까요?\n휴지통으로 이동하며 30일 안에 복구할 수 있어요.",
                 style = AppType.body) },
             confirmButton = {
                 if (isRepeatItem) {
@@ -352,7 +393,7 @@ fun TaskPanel(
             title = { Text("반복 해제", style = AppType.title) },
             text  = { Text("반복을 해제하는 방식을 선택하세요.\n\n" +
                 "· 이 항목만 분리: 이 항목만 일반 할일로 바뀌고,\n  나머지 반복 할일들은 그대로 유지됩니다.\n" +
-                "· 그룹 정리: 같은 그룹의 다른 반복 할일을 모두 삭제하고\n  이 항목만 남깁니다.", style = AppType.body) },
+                "· 그룹 정리: 같은 그룹의 다른 반복 할일을 모두 삭제하고\n  이 항목만 남깁니다. (삭제된 회차는 휴지통에서 복구할 수 있어요)", style = AppType.body) },
             confirmButton = {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = {
@@ -387,18 +428,7 @@ fun TaskPanel(
             confirmButton = {
                 Button(onClick = {
                     showAttachLossWarning = false
-                    val wasDone = task?.isDone ?: false
-                    onSave(TaskModel(
-                        id = taskId, title = title.trim(), note = note.trim(),
-                        dueDate   = if (hasRepeat) null else dueDate.takeIf { it.isNotBlank() },
-                        dueTime   = if (hasRepeat) null else dueTime.takeIf { it.isNotBlank() },
-                        startDate = startDate.takeIf { it.isNotBlank() },
-                        category  = selCat, repeat = repeat, repeatEndDate = null,
-                        isDone      = wasDone,
-                        completedAt = task?.completedAt,
-                        createdAt   = task?.createdAt ?: System.currentTimeMillis()
-                    ), emptyList(), releaseDetach)
-                    scope.launch { commitAttachDeletes?.invoke(); onAttachmentChanged?.invoke() }
+                    saveWithCalendar()
                 }, colors = ButtonDefaults.buttonColors(containerColor = AppColors.danger)) {
                     Text("계속", color = Color.White)
                 }

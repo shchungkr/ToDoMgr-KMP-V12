@@ -55,6 +55,10 @@ object DateUtil {
         } else d.isBefore(LocalDate.now())
     }
 
+    /** 한글 요일 한 글자 (월~일). 런타임에 로케일 데이터가 없어도 항상 한국어로 나오도록 직접 매핑 */
+    fun koDow(d: LocalDate): String = "월화수목금토일"[d.dayOfWeek.value - 1].toString()
+
+
     fun isToday(s: String?) = s != null && s == today()
 
     /**

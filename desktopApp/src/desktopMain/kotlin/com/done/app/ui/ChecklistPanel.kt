@@ -23,6 +23,7 @@ fun ChecklistPanel(
     checklist: ChecklistModel?,
     categories: List<String>,
     existingItems: List<ChecklistItemModel> = emptyList(),
+    allChecklists: List<ChecklistModel> = emptyList(),   // 같은 주 주간운동 중복 검사용
     attachmentRepo: com.done.app.data.DesktopAttachmentRepository? = null,
     maxAttachmentBytes: Long = MAX_ATTACHMENT_BYTES,
     dropbox: com.done.app.data.DesktopDropboxService? = null,
@@ -31,6 +32,7 @@ fun ChecklistPanel(
     isExpanded: Boolean = false,
     onToggleExpand: () -> Unit = {},
     onSave: (ChecklistModel, List<String>, List<Long>, Boolean) -> Unit,
+    onRenameItems: (List<ChecklistItemModel>) -> Unit = {},   // 이름이 바뀐 기존 하위항목
     panelWidth: Dp = 340.dp,
     onDelete: ((ChecklistModel, Boolean) -> Unit)? = null   // Boolean: 반복 전체 삭제 여부
 ) {
@@ -46,6 +48,8 @@ fun ChecklistPanel(
     var titleErr by remember(checklist?.id) { mutableStateOf(false) }
     var itemErr  by remember(checklist?.id) { mutableStateOf(false) }
     var dateErr  by remember(checklist?.id) { mutableStateOf(false) }
+    var dupErr   by remember(checklist?.id) { mutableStateOf(false) }
+    var nextWeek by remember(checklist?.id) { mutableStateOf(checklist?.repeatNextWeek ?: true) }
 
     val isNew = checklist == null
     val clId = remember(checklist?.id) { checklist?.id ?: System.currentTimeMillis() }
@@ -56,6 +60,14 @@ fun ChecklistPanel(
     var addedTitles  by remember(checklist?.id) { mutableStateOf(listOf<String>()) }
     var deletedIds   by remember(checklist?.id) { mutableStateOf(listOf<Long>()) }
     var newItemText  by remember(checklist?.id) { mutableStateOf("") }
+
+    fun commitRenames() {
+        val orig = existingItems.associateBy { it.id }
+        val changed = existingItemModels.filter { m ->
+            val o = orig[m.id]; o != null && m.title.isNotBlank() && o.title != m.title.trim()
+        }.map { it.copy(title = it.title.trim()) }
+        if (changed.isNotEmpty()) onRenameItems(changed)
+    }
 
     // 생성 템플릿 (신규 생성 시에만)
     var template by remember(checklist?.id) { mutableStateOf("자유입력") }
@@ -99,7 +111,7 @@ fun ChecklistPanel(
                         }
                         DropdownMenu(expanded = templateMenuOpen,
                             onDismissRequest = { templateMenuOpen = false }) {
-                            listOf("자유입력", "주간운동").forEach { t ->
+                            listOf("자유입력", "주간운동", "쇼핑목록").forEach { t ->
                                 DropdownMenuItem(text = { Text(t, style = AppType.body) }, onClick = {
                                     templateMenuOpen = false
                                     if (t == template) return@DropdownMenuItem
@@ -109,12 +121,19 @@ fun ChecklistPanel(
                                         val mon = java.time.LocalDate.now().with(
                                             java.time.temporal.TemporalAdjusters.nextOrSame(java.time.DayOfWeek.MONDAY))
                                         val fmt = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd")
-                                        title = "주간운동"; titleErr = false
+                                        title = com.done.app.util.WeeklyExerciseCalc.exerciseTitle(mon); titleErr = false
                                         addedTitles = listOf("1", "2", "3"); itemErr = false
                                         startDate = mon.format(fmt)
                                         dueDate   = mon.plusDays(6).format(fmt); dateErr = false
                                         selCat = "Health"
                                         repeat = RepeatType.NONE   // 시작날짜가 있으면 반복 불가 규칙 유지
+                                    } else if (t == "쇼핑목록") {
+                                        // 이름: 쇼핑목록(카테고리), 마감일: 일주일 후, 하위항목 TBD 1개 기본 생성
+                                        val fmt = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd")
+                                        title = com.done.app.util.ShoppingMemo.titleFor(selCat); titleErr = false
+                                        addedTitles = listOf("TBD"); itemErr = false
+                                        startDate = ""
+                                        dueDate = java.time.LocalDate.now().plusDays(7).format(fmt); dateErr = false
                                     } else {
                                         // 자유입력: 신규 초기 상태로 복원
                                         title = ""; addedTitles = listOf()
@@ -155,7 +174,7 @@ fun ChecklistPanel(
             // 이름
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("이름 *", style = AppType.label)
-                OutlinedTextField(value = title, onValueChange = { title = it; titleErr = false },
+                OutlinedTextField(value = title, onValueChange = { title = it; titleErr = false; dupErr = false },
                     placeholder = { Text("체크리스트 이름", style = AppType.caption, color = AppColors.textHint) },
                     isError = titleErr, modifier = Modifier.fillMaxWidth(), singleLine = true,
                     textStyle = AppType.body, shape = RoundedCornerShape(6.dp),
@@ -186,7 +205,19 @@ fun ChecklistPanel(
                         verticalAlignment = Alignment.CenterVertically) {
                         Text("${idx + 1}.", style = AppType.caption, color = AppColors.textHint,
                             modifier = Modifier.width(20.dp))
-                        Text(item.title, style = AppType.body, modifier = Modifier.weight(1f))
+                        androidx.compose.foundation.text.BasicTextField(
+                            value = item.title,
+                            onValueChange = { v ->
+                                existingItemModels = existingItemModels.toMutableList().also { it[idx] = item.copy(title = v) }
+                            },
+                            singleLine = true,
+                            textStyle = AppType.body.copy(color = AppColors.textPrimary),
+                            cursorBrush = androidx.compose.ui.graphics.SolidColor(AppColors.primary),
+                            modifier = Modifier.weight(1f))
+                        // 완료 여부 표시 (읽기 전용)
+                        Text(if (item.isDone) "✓ 완료" else "○", style = AppType.caption,
+                            color = if (item.isDone) AppColors.primary else AppColors.textHint,
+                            modifier = Modifier.padding(horizontal = 6.dp))
                         IconButton(onClick = {
                             if (item.id != 0L) deletedIds = deletedIds + item.id
                             existingItemModels = existingItemModels.toMutableList().also { it.removeAt(idx) }
@@ -203,7 +234,13 @@ fun ChecklistPanel(
                         verticalAlignment = Alignment.CenterVertically) {
                         Text("${existingItemModels.size + idx + 1}.", style = AppType.caption,
                             color = AppColors.textHint, modifier = Modifier.width(20.dp))
-                        Text(t, style = AppType.body, modifier = Modifier.weight(1f))
+                        androidx.compose.foundation.text.BasicTextField(
+                            value = t,
+                            onValueChange = { v -> addedTitles = addedTitles.toMutableList().also { it[idx] = v } },
+                            singleLine = true,
+                            textStyle = AppType.body.copy(color = AppColors.textPrimary),
+                            cursorBrush = androidx.compose.ui.graphics.SolidColor(AppColors.primary),
+                            modifier = Modifier.weight(1f))
                         IconButton(onClick = {
                             addedTitles = addedTitles.toMutableList().also { it.removeAt(idx) }
                         }, modifier = Modifier.size(20.dp)) {
@@ -228,17 +265,20 @@ fun ChecklistPanel(
             // 마감일 + 시작날짜
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.weight(1f)) {
-                    DatePickerField(dueDate, { dueDate = it; dateErr = false },
+                    DatePickerField(dueDate, { dueDate = it; dateErr = false; dupErr = false
+                        title = com.done.app.util.WeeklyExerciseCalc.autoTitle(title.trim(), startDate, it) },
                         label = "마감일", enabled = !hasRepeat, modifier = Modifier.fillMaxWidth())
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     DatePickerField(startDate, {
-                        startDate = it
+                        startDate = it; dupErr = false
+                        title = com.done.app.util.WeeklyExerciseCalc.autoTitle(title.trim(), it, dueDate)   // 주간운동 이름 주차 실시간 반영
                         if (it.isNotBlank()) repeat = RepeatType.NONE
                     }, label = "시작날짜", enabled = true, modifier = Modifier.fillMaxWidth())
                 }
             }
             if (dateErr) Text("시작날짜가 마감일보다 늦습니다", style = AppType.caption, color = AppColors.danger)
+            if (dupErr) Text("같은 주에 주간운동 체크리스트가 이미 있습니다", style = AppType.caption, color = AppColors.danger)
 
             // 카테고리
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -257,10 +297,16 @@ fun ChecklistPanel(
                     }
                     DropdownMenu(expanded = catExpanded, onDismissRequest = { catExpanded = false }) {
                         DropdownMenuItem(text = { Text("없음", style = AppType.body) },
-                            onClick = { selCat = null; catExpanded = false })
+                            onClick = {
+                                selCat = null; catExpanded = false
+                                if (isNew && template == "쇼핑목록") title = com.done.app.util.ShoppingMemo.titleFor(null)
+                            })
                         categories.forEach { cat ->
                             DropdownMenuItem(text = { Text(cat, style = AppType.body) },
-                                onClick = { selCat = cat; catExpanded = false })
+                                onClick = {
+                                    selCat = cat; catExpanded = false
+                                    if (isNew && template == "쇼핑목록") title = com.done.app.util.ShoppingMemo.titleFor(cat)
+                                })
                         }
                     }
                 }
@@ -291,6 +337,17 @@ fun ChecklistPanel(
                 }
             }
 
+            // 주간운동: 차주반복 (완료하면 바로 다음 주 월~일 체크리스트 자동 생성)
+            if (com.done.app.util.WeeklyExerciseCalc.isWeeklyExercise(title.trim()) && !hasRepeat) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("차주반복", style = AppType.body)
+                        Text("완료하면 다음 주 월~일 체크리스트를 자동 생성", style = AppType.caption, color = AppColors.textSecondary)
+                    }
+                    Switch(checked = nextWeek, onCheckedChange = { nextWeek = it })
+                }
+            }
+
             // 첨부파일
             if (attachmentRepo != null) {
                 HorizontalDivider(color = AppColors.border)
@@ -314,16 +371,24 @@ fun ChecklistPanel(
                     if (title.isBlank()) { titleErr = true; return@Button }
                     if (startDate.isNotBlank() && dueDate.isNotBlank() && startDate > dueDate) { dateErr = true; return@Button }
                     if (isNew && existingItemModels.size + addedTitles.size == 0) { itemErr = true; return@Button }
+                    // 같은 주(월~일)에 주간운동 체크리스트가 이미 있으면 만들지 않음
+                    if (com.done.app.util.WeeklyExerciseCalc.isWeeklyExercise(title.trim()) && allChecklists.any { o ->
+                            o.id != clId && com.done.app.util.WeeklyExerciseCalc.isWeeklyExercise(o.title) &&
+                            com.done.app.util.WeeklyExerciseCalc.isSameWeek(o.startDate, o.dueDate, startDate, dueDate) }) {
+                        dupErr = true; return@Button
+                    }
                     val performSave: () -> Unit = {
                         val wasDone = checklist?.isDone ?: false
-                        onSave(ChecklistModel(id = clId, title = title.trim(), note = note.trim(),
+                        commitRenames(); onSave(ChecklistModel(id = clId, title = com.done.app.util.WeeklyExerciseCalc.autoTitle(title.trim(), startDate, dueDate), note = note.trim(),
                             dueDate = if (hasRepeat) null else dueDate.takeIf { it.isNotBlank() },
                             startDate = startDate.takeIf { it.isNotBlank() },
                             category = selCat, repeat = repeat, repeatGroupId = checklist?.repeatGroupId,
                             isDone = wasDone,
                             completedAt = checklist?.completedAt,
-                            createdAt = checklist?.createdAt ?: System.currentTimeMillis()),
-                            addedTitles, deletedIds, releaseDetach)
+                            createdAt = checklist?.createdAt ?: System.currentTimeMillis(),
+                            isLocked = checklist?.isLocked ?: false,
+                            repeatNextWeek = nextWeek && com.done.app.util.WeeklyExerciseCalc.isWeeklyExercise(title.trim()) && !hasRepeat),
+                            addedTitles.map { it.trim() }.filter { it.isNotEmpty() }, deletedIds, releaseDetach)
                         scope.launch { commitAttachDeletes?.invoke(); onAttachmentChanged?.invoke() }
                     }
                     // 일반→반복(재생성)은 기존 첨부가 유지되지 않음 → 사전 경고
@@ -354,8 +419,8 @@ fun ChecklistPanel(
             onDismissRequest = { showDeleteConfirm = false },
             title = { Text(if (isRepeatItem) "반복 체크리스트 삭제" else "삭제 확인", style = AppType.title) },
             text  = { Text(
-                if (isRepeatItem) "\"$title\"은(는) 반복 체크리스트입니다.\n삭제 범위를 선택하세요."
-                else "\"$title\"을(를) 삭제할까요?\n삭제된 항목은 복구할 수 없습니다.",
+                if (isRepeatItem) "\"$title\"은(는) 반복 체크리스트입니다.\n삭제 범위를 선택하세요.\n휴지통으로 이동하며 30일 안에 복구할 수 있어요."
+                else "\"$title\"을(를) 삭제할까요?\n휴지통으로 이동하며 30일 안에 복구할 수 있어요.",
                 style = AppType.body) },
             confirmButton = {
                 if (isRepeatItem) {
@@ -388,7 +453,7 @@ fun ChecklistPanel(
             title = { Text("반복 해제", style = AppType.title) },
             text  = { Text("반복을 해제하는 방식을 선택하세요.\n\n" +
                 "· 이 항목만 분리: 이 항목만 일반 체크리스트로 바뀌고,\n  나머지 반복 회차들은 그대로 유지됩니다.\n" +
-                "· 그룹 정리: 같은 그룹의 다른 반복 회차를 모두 삭제하고\n  이 항목만 남깁니다.", style = AppType.body) },
+                "· 그룹 정리: 같은 그룹의 다른 반복 회차를 모두 삭제하고\n  이 항목만 남깁니다. (삭제된 회차는 휴지통에서 복구할 수 있어요)", style = AppType.body) },
             confirmButton = {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = {
@@ -420,14 +485,16 @@ fun ChecklistPanel(
                 Button(onClick = {
                     showAttachLossWarning = false
                     val wasDone = checklist?.isDone ?: false
-                    onSave(ChecklistModel(id = clId, title = title.trim(), note = note.trim(),
+                    commitRenames(); onSave(ChecklistModel(id = clId, title = com.done.app.util.WeeklyExerciseCalc.autoTitle(title.trim(), startDate, dueDate), note = note.trim(),
                         dueDate = if (hasRepeat) null else dueDate.takeIf { it.isNotBlank() },
                         startDate = startDate.takeIf { it.isNotBlank() },
                         category = selCat, repeat = repeat, repeatGroupId = checklist?.repeatGroupId,
                         isDone = wasDone,
                         completedAt = checklist?.completedAt,
-                        createdAt = checklist?.createdAt ?: System.currentTimeMillis()),
-                        addedTitles, deletedIds, releaseDetach)
+                        createdAt = checklist?.createdAt ?: System.currentTimeMillis(),
+                        isLocked = checklist?.isLocked ?: false,
+                        repeatNextWeek = nextWeek && com.done.app.util.WeeklyExerciseCalc.isWeeklyExercise(title.trim()) && !hasRepeat),
+                        addedTitles.map { it.trim() }.filter { it.isNotEmpty() }, deletedIds, releaseDetach)
                     scope.launch { commitAttachDeletes?.invoke(); onAttachmentChanged?.invoke() }
                 }, colors = ButtonDefaults.buttonColors(containerColor = AppColors.danger)) {
                     Text("계속", color = Color.White)
