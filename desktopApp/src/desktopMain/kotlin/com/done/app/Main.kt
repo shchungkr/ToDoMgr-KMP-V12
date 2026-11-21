@@ -1,7 +1,10 @@
 package com.done.app
 
 import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.window.Window
+import androidx.compose.ui.window.Tray
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
@@ -51,6 +54,18 @@ fun main() {
     runApp(appDir)
 }
 
+// ── 오류 기록: appDir/error.log 에 시각과 스택트레이스를 남김 (최근 1MB 유지)
+private fun logError(appDir: File, where: String, e: Throwable) {
+    runCatching {
+        val f = File(appDir, "error.log")
+        if (f.exists() && f.length() > 1_000_000L) f.writeText("")
+        val sw = java.io.StringWriter(); e.printStackTrace(java.io.PrintWriter(sw))
+        f.appendText("==== ${java.time.LocalDateTime.now()} [$where] (v${appVersion()})\n$sw\n")
+    }
+}
+private fun appVersion(): String = System.getProperty("todomgr.version") ?: "?"
+
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 private fun runApp(appDir: File) = application {
 
     val dbFile = File(appDir, "todo.db")
@@ -110,6 +125,9 @@ private fun runApp(appDir: File) = application {
         } catch (_: Exception) { }
         try { driver.execute(null, "ALTER TABLE checklists ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)
         } catch (_: Exception) { }
+        // googleEventId 컬럼 추가 (구글 캘린더 연동) — .sq 선언 순서상 맨 끝이므로 ALTER와 일치
+        try { driver.execute(null, "ALTER TABLE tasks ADD COLUMN googleEventId TEXT", 0)
+        } catch (_: Exception) { }
         try { driver.execute(null, "ALTER TABLE ddays ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)
         } catch (_: Exception) { }
         try { driver.execute(null, "ALTER TABLE memos ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)
@@ -160,6 +178,14 @@ private fun runApp(appDir: File) = application {
             }
         } catch (_: Exception) { }
 
+        // repeatNextWeek 컬럼 추가 (주간운동 차주반복) — .sq 선언 순서상 맨 끝이므로 ALTER와 일치
+        // (위 물리 순서 정규화 이후에 실행해야 재구성 테이블에도 안전)
+        try { driver.execute(null, "ALTER TABLE checklists ADD COLUMN repeatNextWeek INTEGER NOT NULL DEFAULT 0", 0)
+        } catch (_: Exception) { }
+        // dueTime 컬럼 추가 (체크리스트 마감 시간) — .sq 선언 순서상 repeatNextWeek 다음, 맨 끝
+        try { driver.execute(null, "ALTER TABLE checklists ADD COLUMN dueTime TEXT", 0)
+        } catch (_: Exception) { }
+
         // memo 컬럼 추가 (하위항목 짧은 메모)
         try { driver.execute(null, "ALTER TABLE checklist_items ADD COLUMN memo TEXT", 0)
         } catch (_: Exception) { }
@@ -188,6 +214,11 @@ private fun runApp(appDir: File) = application {
                 )
             """.trimIndent(), 0)
         } catch (_: Exception) { /* 이미 존재하면 무시 */ }
+        // ddays 일정 컬럼 추가 — .sq 선언 순서(맨 끝)와 일치
+        for (col in listOf("isEvent INTEGER NOT NULL DEFAULT 0", "startDate TEXT", "startTime TEXT",
+                           "endTime TEXT", "googleEventId TEXT")) {
+            try { driver.execute(null, "ALTER TABLE ddays ADD COLUMN $col", 0) } catch (_: Exception) { }
+        }
         // memos 테이블 생성
         try { driver.execute(null, """
             CREATE TABLE IF NOT EXISTS memos (
@@ -209,12 +240,27 @@ private fun runApp(appDir: File) = application {
     val memoRepo       = DesktopMemoRepository(db)
     val categoryRepo   = DesktopCategoryRepository(db)
     val vm             = HomeViewModel(taskRepo, checklistRepo, ddayRepo, categoryRepo, repeatSettings, memoRepo = memoRepo)
+    // 휴지통: 삭제한 항목을 30일 보관 (이 기기에만 저장)
+    val trashStore     = com.done.app.data.TrashStore(File(appDir, "trash.json"), taskRepo, checklistRepo, ddayRepo, memoRepo)
+    vm.trashSink       = trashStore
+    // 일정 → 구글 캘린더 반영 (연결돼 있을 때만). 성공하면 구글 일정 ID 를 일정에 기록
+    vm.eventCalendarPush = { d, onDone ->
+        val gcal = com.done.app.data.GoogleCalendar.service
+        if (gcal.isConnected) {
+            com.done.app.data.GoogleCalendar.appScope.launch {
+                gcal.upsertEvent(d).onSuccess { gid ->
+                    if (gid != d.googleEventId) { vm.linkDDayGoogleEvent(d.id, gid).join(); onDone() }
+                }
+            }
+        }
+    }
 
     val tokenFile      = File(appDir, "dropbox_token.txt")
     val attachDir      = File(appDir, "attachments").also { it.mkdirs() }
     val dropbox        = DesktopDropboxService(tokenFile)
     val attachmentRepo = DesktopAttachmentRepository(db, attachDir)
     val syncManager    = DesktopSyncManager(dropbox, taskRepo, checklistRepo, categoryRepo, ddayRepo, memoRepo, attachmentRepo, repeatSettings)
+    syncManager.trashStore = trashStore
 
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -234,6 +280,18 @@ private fun runApp(appDir: File) = application {
         }
     }
 
+    // 캘린더에 아직 못 올린 일정이 있으면 시작 후 재시도 (연결돼 있을 때만)
+    // (재연결 직후에도 반영되도록 5분마다 반복)
+    appScope.launch {
+        delay(5000L)
+        while (isActive) {
+            if (com.done.app.data.GoogleCalendar.service.isConnected)
+                ddayRepo.getAll().filter { it.isEvent && it.googleEventId == null }
+                    .forEach { d -> vm.pushEventToCalendar(d) { } }
+            delay(5 * 60 * 1000L)
+        }
+    }
+
     appScope.launch {
         while (isActive) {
             delay(5 * 60 * 1000L)
@@ -241,8 +299,8 @@ private fun runApp(appDir: File) = application {
         }
     }
 
-    Window(
-        onCloseRequest = {
+    // 정상 종료 처리 (동기화 업로드 후 종료) — 창 닫기와 오류 안내창의 [종료]에서 공용
+    fun closeApp() {
             if (dropbox.isInitialized()) {
                 val success = runBlocking(Dispatchers.IO) {
                     withTimeoutOrNull(5000L) {
@@ -257,7 +315,94 @@ private fun runApp(appDir: File) = application {
             }
             appScope.cancel()
             exitApplication()
+    }
+
+    // 백그라운드 스레드에서 처리되지 않은 오류는 기록만 하고 앱은 계속 실행
+    Thread.setDefaultUncaughtExceptionHandler { t, e -> logError(appDir, "thread:${t.name}", e) }
+
+    // 화면(클릭·포커스·그리기) 처리 중 오류: 기본 동작은 앱 종료 → 기록 후 재시작 권장 안내로 대체
+    var errorDialogOpen = false
+    val windowExceptionHandlerFactory = androidx.compose.ui.window.WindowExceptionHandlerFactory { _ ->
+        androidx.compose.ui.window.WindowExceptionHandler { e ->
+            logError(appDir, "ui", e)
+            if (!errorDialogOpen) {
+                errorDialogOpen = true
+                javax.swing.SwingUtilities.invokeLater {
+                    val choice = javax.swing.JOptionPane.showOptionDialog(
+                        null,
+                        "화면 처리 중 오류가 발생했습니다.\n" +
+                            "저장된 데이터는 안전하지만, 입력 중이던 내용은 반영되지 않았을 수 있습니다.\n" +
+                            "화면이 정상 동작하지 않을 수 있으니 앱을 재시작하는 것을 권장합니다.\n\n" +
+                            "오류 기록: ${File(appDir, "error.log").absolutePath}",
+                        "ToDoMgr 오류",
+                        javax.swing.JOptionPane.YES_NO_OPTION,
+                        javax.swing.JOptionPane.WARNING_MESSAGE,
+                        null,
+                        arrayOf("종료 (동기화 후)", "계속 사용"),
+                        "종료 (동기화 후)"
+                    )
+                    errorDialogOpen = false
+                    if (choice == 0) closeApp()
+                }
+            }
+        }
+    }
+
+    // ── 트레이 (macOS 메뉴 막대 / Windows 작업표시줄 알림 영역)
+    //   창을 닫으면 앱은 트레이에 남아 알림을 계속 보내고, 트레이 메뉴의 [종료]로 완전히 끝낸다.
+    //   트레이를 지원하지 않는 환경에서는 예전처럼 창을 닫으면 종료.
+    val traySupported = androidx.compose.ui.window.isTraySupported
+    var windowVisible by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(true) }
+    val trayState = androidx.compose.ui.window.rememberTrayState()
+    fun notifyTray(title: String, message: String) {
+        // macOS: 알림센터에 직접(osascript) — 실패하면 트레이 알림으로 대체 / Windows 등: 트레이 알림
+        if (DesktopNotifyBus.isMac) {
+            Thread { if (!DesktopNotifyBus.sendMac(title, message) && traySupported)
+                trayState.sendNotification(androidx.compose.ui.window.Notification(
+                    title, message, androidx.compose.ui.window.Notification.Type.Info)) }.start()
+            return
+        }
+        if (traySupported) trayState.sendNotification(
+            androidx.compose.ui.window.Notification(title, message, androidx.compose.ui.window.Notification.Type.Info))
+    }
+    DesktopNotifyBus.send = { t, m -> notifyTray(t, m) }
+    if (traySupported) {
+        Tray(   // ApplicationScope 확장 함수라 import 후 짧은 이름으로 호출해야 함
+            icon = androidx.compose.ui.res.painterResource("AppIcon.png"),
+            state = trayState,
+            tooltip = "To Do Manager",
+            onAction = { windowVisible = true },
+            menu = {
+                Item("열기", onClick = { windowVisible = true })
+                Separator()
+                Item("종료", onClick = { closeApp() })
+            }
+        )
+    }
+    // 알림 스케줄러 (미완료 알림 · 마감 30분 전 알림) — 앱 실행 중에만 동작
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        DesktopNotifier(taskRepo, checklistRepo) { t, m -> notifyTray(t, m) }.start(appScope)
+        // macOS: 창을 트레이로 숨긴 뒤 Dock 아이콘을 누르면 다시 열기
+        runCatching {
+            java.awt.Desktop.getDesktop().addAppEventListener(
+                java.awt.desktop.AppReopenedListener { windowVisible = true })
+        }
+    }
+
+    androidx.compose.runtime.CompositionLocalProvider(
+        androidx.compose.ui.window.LocalWindowExceptionHandlerFactory provides windowExceptionHandlerFactory
+    ) {
+    Window(
+        onCloseRequest = {
+            if (traySupported) {
+                windowVisible = false
+                if (!DesktopNotifySettings.trayHintShown) {
+                    DesktopNotifySettings.trayHintShown = true
+                    notifyTray("To Do Manager", "트레이에서 계속 실행 중이에요. 완전히 끝내려면 트레이 아이콘 메뉴의 [종료]를 누르세요.")
+                }
+            } else closeApp()
         },
+        visible = windowVisible,
         title = "To Do Manager",
         state = rememberWindowState(width = 900.dp, height = 680.dp)
     ) {
@@ -276,6 +421,8 @@ private fun runApp(appDir: File) = application {
         }
         window.minimumSize = Dimension(minW, minH)
         App(vm, categoryRepo, syncManager, repeatSettings, attachmentRepo,
-            taskRepo = taskRepo, checklistRepo = checklistRepo, ddayRepo = ddayRepo, memoRepo = memoRepo)
+            taskRepo = taskRepo, checklistRepo = checklistRepo, ddayRepo = ddayRepo, memoRepo = memoRepo,
+            trashStore = trashStore)
     }
+    }   // CompositionLocalProvider
 }

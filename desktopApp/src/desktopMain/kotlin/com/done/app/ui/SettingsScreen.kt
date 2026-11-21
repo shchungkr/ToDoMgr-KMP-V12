@@ -31,6 +31,8 @@ import com.done.app.util.RepeatSettingsStore
 import com.done.app.viewmodel.HomeViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import kotlinx.coroutines.withContext
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
@@ -65,6 +67,7 @@ fun SettingsScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
         mutableStateOf(attachSizeSteps.indexOfFirst { it.first == cur }.takeIf { it >= 0 } ?: 0)
     }
     val scope = rememberCoroutineScope()
+    var catBlockMsg by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(syncManager.dropbox.isInitialized()) {
         if (syncManager.dropbox.isInitialized())
@@ -74,15 +77,36 @@ fun SettingsScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
     val scrollState = rememberScrollState()
     val showScrollbar = scrollState.canScrollForward || scrollState.canScrollBackward
 
-    Box(modifier = Modifier.fillMaxSize().background(AppColors.bg)) {
+    // 섹션 바로가기: 각 섹션의 세로 위치를 기록해 두고 칩을 누르면 그 위치로 스크롤
+    val anchors = remember { mutableStateMapOf<String, Int>() }
+    fun Modifier.anchor(key: String) = this.onGloballyPositioned { anchors[key] = it.positionInParent().y.toInt() }
+    val jumpScope = rememberCoroutineScope()
+
+    Column(Modifier.fillMaxSize().background(AppColors.bg)) {
+    // ── 상단 고정: 제목 + 섹션 바로가기 칩
+    Column(Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 24.dp, bottom = 8.dp)) {
+        Text("설정", style = AppType.title, fontWeight = FontWeight.Bold, color = AppColors.textPrimary)
+        Spacer(Modifier.height(8.dp))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("theme" to "테마", "sync" to "동기화", "cal" to "캘린더", "cat" to "카테고리",
+                   "view" to "기본보기", "notify" to "알림", "io" to "Exp/Imp", "about" to "About").forEach { (k, lbl) ->
+                Box(Modifier.clip(RoundedCornerShape(12.dp))
+                    .background(AppColors.surface)
+                    .border(1.dp, AppColors.border, RoundedCornerShape(12.dp))
+                    .clickable { anchors[k]?.let { y -> jumpScope.launch { scrollState.animateScrollTo(y) } } }
+                    .padding(horizontal = 10.dp, vertical = 3.dp)) {
+                    Text(lbl, style = AppType.caption, color = AppColors.textSecondary)
+                }
+            }
+        }
+    }
+    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
     Column(modifier = Modifier.fillMaxSize()
-        .verticalScroll(scrollState).padding(24.dp),
+        .verticalScroll(scrollState).padding(start = 24.dp, end = 24.dp, bottom = 24.dp, top = 8.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp)) {
 
-        Text("설정", style = AppType.title, fontWeight = FontWeight.Bold, color = AppColors.textPrimary)
-
         // ── 테마
-        SettingsSection("테마") {
+        SettingsSection("테마", Modifier.anchor("theme")) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ThemeModeButton(
                     label = "다크 모드",
@@ -100,7 +124,7 @@ fun SettingsScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
         }
 
         // ── Dropbox 동기화
-        SettingsSection("DROPBOX 동기화") {
+        SettingsSection("DROPBOX 동기화", Modifier.anchor("sync")) {
             if (syncManager.dropbox.isInitialized()) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -218,13 +242,30 @@ fun SettingsScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
             }
         }
 
+        // ── 구글 캘린더
+        Box(Modifier.anchor("cal")) { GoogleCalendarSettings() }
+
+        catBlockMsg?.let { msg ->
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { catBlockMsg = null },
+                title = { Text("카테고리를 삭제할 수 없어요", style = AppType.title) },
+                text = { Text(msg, style = AppType.body) },
+                confirmButton = { androidx.compose.material3.TextButton(onClick = { catBlockMsg = null }) { Text("확인") } }
+            )
+        }
         // ── 카테고리
-        SettingsSection("CATEGORIES") {
+        SettingsSection("CATEGORIES", Modifier.anchor("cat")) {
             if (categories.isNotEmpty()) {
                 androidx.compose.foundation.layout.FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.fillMaxWidth()) {
-                    categories.forEach { cat -> CategoryTile(cat) { vm.deleteCategory(cat) } }
+                    categories.forEach { cat -> CategoryTile(cat) {
+                        scope.launch {
+                            val n = vm.categoryUsageCount(cat)
+                            if (n > 0) catBlockMsg = "'$cat' 카테고리가 지정된 항목이 ${n}개 있어 삭제할 수 없어요.\n해당 항목의 카테고리를 먼저 바꾸거나 해제해 주세요."
+                            else vm.deleteCategory(cat)
+                        }
+                    } }
                 }
                 Spacer(Modifier.height(10.dp))
             }
@@ -273,14 +314,17 @@ fun SettingsScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
 
         // ── 기본보기 섹션
         if (repeatSettings != null) {
-            ViewRangeSection(repeatSettings, vm)
+            Box(Modifier.anchor("view")) { ViewRangeSection(repeatSettings, vm) }
         }
+
+        // ── 알림 섹션 (기본 켜짐)
+        Box(Modifier.anchor("notify")) { NotifySettingsSection() }
 
         // ── EXPORT 섹션
         val ioScope = rememberCoroutineScope()
         var exportStatus by remember { mutableStateOf("") }
         var importStatus by remember { mutableStateOf("") }
-        SettingsSection("EXPORT") {
+        SettingsSection("EXPORT", Modifier.anchor("io")) {
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("CSV로 내보내기", style = AppType.body)
@@ -374,8 +418,8 @@ fun SettingsScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
         }
 
         // ── 앱 정보
-        SettingsSection("ABOUT") {
-            Text("ToDoMgr  v4.1", style = AppType.body, fontWeight = FontWeight.Medium)
+        SettingsSection("ABOUT", Modifier.anchor("about")) {
+            Text("ToDoMgr  v${System.getProperty("todomgr.version") ?: "dev"}", style = AppType.body, fontWeight = FontWeight.Medium)
             Text("by shchung", style = AppType.caption, color = AppColors.textSecondary)
             Text("Kotlin Multiplatform + Compose Desktop", style = AppType.caption, color = AppColors.textHint)
         }
@@ -403,6 +447,7 @@ fun SettingsScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
         )
     }
     } // Box
+    } // Column
 }
 
 // ── 반복 설정 섹션 (기능 6)
@@ -417,6 +462,7 @@ fun ViewRangeSection(rs: RepeatSettingsStore, vm: HomeViewModel) {
             Spacer(Modifier.height(2.dp))
             listOf(
                 "prev_next" to "전월1일-익월말  (전달 1일 ~ 다음달 말일 + 마감 없는 항목)",
+                "this_year" to "올해만 (${java.time.LocalDate.now().year}년)  (1월 1일 ~ 12월 31일 + 마감 없는 항목)",
                 "all"   to "전체  (마감일과 무관하게 모두 표시)"
             ).forEach { (key, label) ->
                 Row(modifier = Modifier.fillMaxWidth()
@@ -583,8 +629,8 @@ fun ThemeModeButton(label: String, icon: androidx.compose.ui.graphics.vector.Ima
 }
 
 @Composable
-fun SettingsSection(title: String, content: @Composable ColumnScope.() -> Unit) {
-    Column {
+fun SettingsSection(title: String, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    Column(modifier) {
         Text(title, style = AppType.label, color = AppColors.textSecondary,
             modifier = Modifier.padding(bottom = 6.dp))
         Card(modifier = Modifier.fillMaxWidth(),
@@ -594,5 +640,157 @@ fun SettingsSection(title: String, content: @Composable ColumnScope.() -> Unit) 
             border = CardDefaults.outlinedCardBorder()) {
             Column(modifier = Modifier.padding(14.dp), content = content)
         }
+    }
+}
+
+
+@Composable
+fun GoogleCalendarSettings() {
+    val gcal = remember { com.done.app.data.GoogleCalendar.service }
+    val scope = rememberCoroutineScope()
+    var clientId     by remember { mutableStateOf(gcal.clientId) }
+    var clientSecret by remember { mutableStateOf(gcal.clientSecret) }
+    var calendarId   by remember { mutableStateOf(gcal.calendarId) }
+    var connected    by remember { mutableStateOf(gcal.isConnected) }
+    var busy         by remember { mutableStateOf(false) }
+    var message      by remember { mutableStateOf("") }
+    var authUrl      by remember { mutableStateOf("") }
+
+    fun saveFields() { gcal.clientId = clientId; gcal.clientSecret = clientSecret; gcal.calendarId = calendarId }
+
+    SettingsSection("구글 캘린더") {
+        if (connected) {
+            Text("연결됨 · 할일 패널의 '구글 캘린더에 등록'으로 일정을 만들고 수정해요.",
+                style = AppType.body, color = AppColors.textSecondary)
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(value = calendarId, onValueChange = { calendarId = it; gcal.calendarId = it },
+                label = { Text("캘린더 ID (기본: primary)", style = AppType.caption) },
+                singleLine = true, textStyle = AppType.body, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(onClick = { gcal.disconnect(); connected = false; message = "연결을 해제했어요" },
+                modifier = Modifier.height(32.dp), shape = RoundedCornerShape(6.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp)) {
+                Text("연결 해제", style = AppType.caption)
+            }
+        } else {
+            Text("구글 Cloud 콘솔에서 만든 '데스크톱 앱' OAuth 클라이언트를 입력한 뒤 연결하세요.",
+                style = AppType.body, color = AppColors.textSecondary)
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(value = clientId, onValueChange = { clientId = it },
+                label = { Text("클라이언트 ID", style = AppType.caption) },
+                singleLine = true, textStyle = AppType.body, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(6.dp))
+            OutlinedTextField(value = clientSecret, onValueChange = { clientSecret = it },
+                label = { Text("클라이언트 보안 비밀", style = AppType.caption) },
+                singleLine = true, textStyle = AppType.body,
+                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(6.dp))
+            OutlinedTextField(value = calendarId, onValueChange = { calendarId = it },
+                label = { Text("캘린더 ID (기본: primary)", style = AppType.caption) },
+                singleLine = true, textStyle = AppType.body, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(8.dp))
+            Button(onClick = {
+                saveFields(); busy = true; message = "브라우저에서 구글 로그인을 완료해주세요…"
+                scope.launch {
+                    val err = gcal.connect { authUrl = it }
+                    busy = false
+                    connected = gcal.isConnected
+                    message = err ?: "연결됐어요"
+                    if (err == null) authUrl = ""
+                }
+            }, enabled = !busy && clientId.isNotBlank() && clientSecret.isNotBlank(),
+                modifier = Modifier.height(32.dp), shape = RoundedCornerShape(6.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp)) {
+                Text(if (busy) "연결 중…" else "구글 계정 연결", style = AppType.caption, color = Color.White)
+            }
+        }
+        if (message.isNotEmpty())
+            Text(message, style = AppType.caption, color = AppColors.primary, modifier = Modifier.padding(top = 6.dp))
+        if (authUrl.isNotEmpty() && !connected) {
+            TextButton(onClick = {
+                java.awt.Toolkit.getDefaultToolkit().systemClipboard
+                    .setContents(java.awt.datatransfer.StringSelection(authUrl), null)
+                message = "로그인 주소를 복사했어요. 브라우저에 붙여 넣어 열어주세요"
+            }) { Text("로그인 주소 복사", style = AppType.caption) }
+        }
+    }
+}
+
+
+/** 알림 설정: 미완료 알림(매일 정한 시각) · 마감 알림(마감 30분 전) — 앱이 실행 중(트레이 포함)일 때 동작 */
+@Composable
+fun NotifySettingsSection() {
+    val ns = com.done.app.data.DesktopNotifySettings
+    var daily by remember { mutableStateOf(ns.dailyEnabled) }
+    var due by remember { mutableStateOf(ns.dueEnabled) }
+    var dailyTime by remember { mutableStateOf("%02d:%02d".format(ns.dailyHour, ns.dailyMinute)) }
+    SettingsSection("알림") {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.weight(1f)) {
+                Text("미완료 알림", style = AppType.body)
+                Text("매일 정한 시각에 오늘 남은 할 일·체크리스트 개수를 알려드려요",
+                    style = AppType.caption, color = AppColors.textSecondary)
+            }
+            Switch(checked = daily, onCheckedChange = { daily = it; ns.dailyEnabled = it },
+                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = AppColors.primary))
+        }
+        if (daily) {
+            TimePickerField(value = dailyTime, onValueChange = { v ->
+                if (v.isNotBlank()) {
+                    dailyTime = v
+                    ns.dailyHour = v.substringBefore(":").toIntOrNull() ?: 20
+                    ns.dailyMinute = v.substringAfter(":").toIntOrNull() ?: 0
+                    ns.lastDailyDate = ""   // 시각을 바꾸면 오늘 다시 알릴 수 있게
+                }
+            }, modifier = Modifier.width(240.dp))
+        }
+        Spacer(Modifier.height(4.dp))
+        HorizontalDivider(color = AppColors.divider)
+        Spacer(Modifier.height(4.dp))
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.weight(1f)) {
+                Text("마감 알림", style = AppType.body)
+                Text("마감 시간이 정해진 할 일·체크리스트를 고른 시점마다 알려드려요 (여러 개 선택 가능)",
+                    style = AppType.caption, color = AppColors.textSecondary)
+            }
+            Switch(checked = due, onCheckedChange = { due = it; ns.dueEnabled = it },
+                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = AppColors.primary))
+        }
+        // 마감 알림 시점 (여러 개 선택, 최소 1개)
+        var offs by remember { mutableStateOf(ns.dueOffsets) }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            ns.ALL_OFFSETS.forEach { o ->
+                val sel = o in offs
+                Box(Modifier.clip(RoundedCornerShape(6.dp))
+                    .background(if (sel && due) AppColors.primary else AppColors.surface)
+                    .border(1.dp, if (sel) AppColors.primary else AppColors.border, RoundedCornerShape(6.dp))
+                    .clickable(enabled = due) {
+                        val n = if (sel) (if (offs.size > 1) offs - o else offs) else offs + o
+                        offs = n; ns.dueOffsets = n
+                    }
+                    .padding(horizontal = 10.dp, vertical = 4.dp)) {
+                    Text(if (o == 60) "1시간 전" else "${o}분 전", style = AppType.caption,
+                        color = if (sel && due) Color.White else if (due) AppColors.textSecondary else AppColors.textHint)
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        // 알림이 실제로 오는지 바로 확인
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton(onClick = {
+                com.done.app.data.DesktopNotifyBus.send?.invoke("To Do Manager 테스트 알림", "알림이 잘 오고 있어요 ✅")
+            }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) {
+                Text("테스트 알림 보내기", style = AppType.caption)
+            }
+            if (com.done.app.data.DesktopNotifyBus.isMac) {
+                Spacer(Modifier.width(8.dp))
+                Text("안 오면 시스템 설정 > 알림에서 '스크립트 편집기' 알림을 허용해 주세요",
+                    style = AppType.caption, color = AppColors.textHint)
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Text("창을 닫아도 트레이(메뉴 막대·작업표시줄 알림 영역)에서 계속 실행되며 알림을 보내요. 완전히 끝내려면 트레이 아이콘 메뉴의 [종료]를 누르세요.",
+            style = AppType.caption, color = AppColors.textHint)
     }
 }
