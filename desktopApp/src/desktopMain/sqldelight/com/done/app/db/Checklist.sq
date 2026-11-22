@@ -11,7 +11,9 @@ CREATE TABLE IF NOT EXISTS checklists (
     updatedAt INTEGER NOT NULL DEFAULT 0,
     completedAt INTEGER,
     startDate TEXT,
-    isLocked INTEGER NOT NULL DEFAULT 0
+    isLocked INTEGER NOT NULL DEFAULT 0,
+    repeatNextWeek INTEGER NOT NULL DEFAULT 0,
+    dueTime TEXT
 );
 
 CREATE TABLE IF NOT EXISTS checklist_items (
@@ -34,11 +36,11 @@ selectByGroupId:
 SELECT * FROM checklists WHERE repeatGroupId=? AND id!=?;
 
 insertChecklist:
-INSERT OR REPLACE INTO checklists (id, title, note, dueDate, category, repeat, isDone, createdAt, repeatGroupId, updatedAt, completedAt, startDate, isLocked)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?);
+INSERT OR REPLACE INTO checklists (id, title, note, dueDate, category, repeat, isDone, createdAt, repeatGroupId, updatedAt, completedAt, startDate, isLocked, repeatNextWeek, dueTime)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);
 
 updateChecklist:
-UPDATE checklists SET title=?, note=?, dueDate=?, category=?, repeat=?, isDone=?, repeatGroupId=?, updatedAt=?, completedAt=?, startDate=?, isLocked=? WHERE id=?;
+UPDATE checklists SET title=?, note=?, dueDate=?, category=?, repeat=?, isDone=?, repeatGroupId=?, updatedAt=?, completedAt=?, startDate=?, isLocked=?, repeatNextWeek=?, dueTime=? WHERE id=?;
 
 deleteChecklist:
 DELETE FROM checklists WHERE id=?;

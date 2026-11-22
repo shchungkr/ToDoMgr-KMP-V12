@@ -1,6 +1,7 @@
 package com.done.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.FlowRow
@@ -74,7 +75,7 @@ fun DatePickerField(value: String, onValueChange: (String) -> Unit,
             .background(
                 if (enabled) AppColors.surface else AppColors.bg,
                 RoundedCornerShape(6.dp))
-            .then(if (enabled) Modifier.clickable { showPicker = !showPicker; if (!showPicker.not()) onOpen() } else Modifier)
+            .clickable(enabled = enabled) { showPicker = !showPicker; if (!showPicker.not()) onOpen() }
             .height(36.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Spacer(Modifier.width(8.dp))
@@ -142,7 +143,7 @@ fun CalendarPicker(selectedDate: LocalDate?, onSelect: (LocalDate) -> Unit, onDi
                 Row(Modifier.fillMaxWidth()) {
                     week.forEachIndexed { idx, date ->
                         Box(Modifier.weight(1f).height(26.dp).padding(1.dp)
-                            .then(if (date != null) Modifier.clickable { onSelect(date) } else Modifier),
+                            .clickable(enabled = date != null) { if (date != null) onSelect(date) },
                             contentAlignment = Alignment.Center) {
                             if (date != null) {
                                 val isSelected = date == selectedDate
@@ -182,10 +183,11 @@ fun TimePickerField(value: String, onValueChange: (String) -> Unit,
                     modifier: Modifier = Modifier,
                     onPickerOpen: () -> Unit = {}) {
     var showPicker by remember { mutableStateOf(false) }
-    var hour   by remember { mutableStateOf(value.takeIf { it.isNotBlank() }?.split(":")?.get(0)?.toIntOrNull() ?: 9) }
-    var minute by remember { mutableStateOf(value.takeIf { it.isNotBlank() }?.split(":")?.getOrNull(1)?.toIntOrNull() ?: 0) }
+    // value가 바깥에서 바뀌어도(예: 일정 종료시간 자동 +1시간) 선택기 초기값이 따라가도록 value를 키로 사용
+    var hour   by remember(value) { mutableStateOf(value.takeIf { it.isNotBlank() }?.split(":")?.get(0)?.toIntOrNull() ?: 9) }
+    var minute by remember(value) { mutableStateOf(value.takeIf { it.isNotBlank() }?.split(":")?.getOrNull(1)?.toIntOrNull() ?: 0) }
 
-    FormField("알림시간", modifier = modifier) {
+    FormField("시간", modifier = modifier) {
         Row(modifier = Modifier.fillMaxWidth()
             .background(AppColors.surface, RoundedCornerShape(6.dp))
             .clickable { if (!showPicker) { showPicker = true; onPickerOpen() } else showPicker = false }.height(36.dp),
@@ -213,15 +215,37 @@ fun TimePickerField(value: String, onValueChange: (String) -> Unit,
                 colors = CardDefaults.cardColors(containerColor = AppColors.surfaceElevated),
                 elevation = CardDefaults.cardElevation(4.dp)) {
                 Column(Modifier.padding(10.dp)) {
-                    Text("시간 선택", style = AppType.caption, fontWeight = FontWeight.Medium)
+                    // 오전/오후는 타이틀 줄 오른쪽에서 선택, 시(1~12)·분(10분 단위)은 아랫줄 스테퍼
+                    val isPm = hour >= 12
+                    val h12 = if (hour % 12 == 0) 12 else hour % 12
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text("시간 선택", style = AppType.caption, fontWeight = FontWeight.Medium,
+                            maxLines = 1, softWrap = false,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Clip,
+                            modifier = Modifier.weight(1f))
+                        listOf(false to "오전", true to "오후").forEachIndexed { i, (pm, lbl) ->
+                            val sel = pm == isPm
+                            if (i > 0) Spacer(Modifier.width(4.dp))
+                            Box(Modifier.clip(RoundedCornerShape(4.dp))
+                                .background(if (sel) AppColors.primary else AppColors.surface)
+                                .border(1.dp, if (sel) AppColors.primary else AppColors.border, RoundedCornerShape(4.dp))
+                                .clickable { hour = (h12 % 12) + (if (pm) 12 else 0) }
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                                contentAlignment = Alignment.Center) {
+                                Text(lbl, style = AppType.caption, maxLines = 1, softWrap = false,
+                                    color = if (sel) Color.White else AppColors.textSecondary)
+                            }
+                        }
+                    }
                     Spacer(Modifier.height(8.dp))
                     Row(verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center, modifier = Modifier.fillMaxWidth()) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text("시", style = AppType.label)
                             Spacer(Modifier.height(2.dp))
+                            // 내부는 0~23 으로 돌려서 11 → 12 를 넘으면 오전/오후가 자동으로 바뀜 (표시는 1~12)
                             NumberScrollerSmall(value = hour, range = 0..23,
-                                display = { h -> if (h < 12) "오전 ${if (h==0) 12 else h}" else "오후 ${if (h==12) 12 else h-12}" },
+                                display = { h -> "${if (h % 12 == 0) 12 else h % 12}" },
                                 onValueChange = { hour = it })
                         }
                         Text(":", style = AppType.body, fontWeight = FontWeight.Bold,
@@ -231,7 +255,7 @@ fun TimePickerField(value: String, onValueChange: (String) -> Unit,
                             Spacer(Modifier.height(2.dp))
                             NumberScrollerSmall(value = minute, range = 0..59,
                                 display = { m -> String.format("%02d", m) },
-                                onValueChange = { minute = it })
+                                onValueChange = { minute = it }, step = 10)
                         }
                     }
                     Spacer(Modifier.height(8.dp))
@@ -251,11 +275,11 @@ fun TimePickerField(value: String, onValueChange: (String) -> Unit,
 }
 
 @Composable
-fun NumberScrollerSmall(value: Int, range: IntRange, display: (Int) -> String, onValueChange: (Int) -> Unit) {
+fun NumberScrollerSmall(value: Int, range: IntRange, display: (Int) -> String, onValueChange: (Int) -> Unit, step: Int = 1) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         IconButton(onClick = {
             // 위 = 증가, 끝에서 순환
-            onValueChange(if (value < range.last) value + 1 else range.first)
+            onValueChange(if (value + step <= range.last) value + step else range.first)
         }, modifier = Modifier.size(22.dp)) {
             Icon(Icons.Default.KeyboardArrowUp, null, modifier = Modifier.size(16.dp))
         }
@@ -263,7 +287,7 @@ fun NumberScrollerSmall(value: Int, range: IntRange, display: (Int) -> String, o
             modifier = Modifier.width(52.dp).wrapContentWidth(Alignment.CenterHorizontally))
         IconButton(onClick = {
             // 아래 = 감소, 끝에서 순환
-            onValueChange(if (value > range.first) value - 1 else range.last)
+            onValueChange(if (value - step >= range.first) value - step else (range.last - (range.last - range.first) % step))
         }, modifier = Modifier.size(22.dp)) {
             Icon(Icons.Default.KeyboardArrowDown, null, modifier = Modifier.size(16.dp))
         }

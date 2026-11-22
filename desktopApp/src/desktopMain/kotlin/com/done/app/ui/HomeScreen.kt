@@ -22,11 +22,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.*
 import com.done.app.model.*
@@ -40,9 +42,24 @@ import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Locale
 
+private fun idOfAny(a: Any): Long = when (a) {
+    is TaskModel -> a.id
+    is ChecklistModel -> a.id
+    is com.done.app.model.DDayModel -> a.id
+    else -> 0L
+}
+
+/** D-Day 와 일정을 구분된 섹션으로 추가 */
+internal fun MutableList<ListItem>.addDDaySections(list: List<com.done.app.model.DDayModel>) {
+    val dd = list.filter { !it.isEvent }; val ev = list.filter { it.isEvent }
+    if (dd.isNotEmpty()) { add(ListItem.Section("D-Day")); dd.forEach { add(ListItem.DDay(it)) } }
+    if (ev.isNotEmpty()) { add(ListItem.Section("일정")); ev.forEach { add(ListItem.DDay(it)) } }
+}
+
 sealed class ListItem {
     abstract val key: String
-    data class Section(val label: String, val keyId: String = label) : ListItem() { override val key = "sec_$keyId" }
+    data class Section(val label: String, val keyId: String = label,
+        val collapseKey: String? = null, val collapsed: Boolean = false, val count: Int = 0) : ListItem() { override val key = "sec_$keyId" }
     data class Task(val task: TaskModel, val isTop: Boolean = false, val isTimedOverdue: Boolean = false) : ListItem() { override val key = "t_${task.id}" }
     data class ClHeader(val cl: ChecklistModel, val doneCount: Int, val totalCount: Int, val expanded: Boolean, val isTop: Boolean = false) : ListItem() { override val key = "cl_${cl.id}" }
     data class ClInfo(val cl: ChecklistModel) : ListItem() { override val key = "clinfo_${cl.id}" }
@@ -59,7 +76,8 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                onNavigate: (NavScreen) -> Unit,
                syncManager: com.done.app.data.DesktopSyncManager? = null,
                attachmentRepo: com.done.app.data.DesktopAttachmentRepository? = null,
-               desktopRepeatSettings: com.done.app.data.DesktopRepeatSettings? = null) {
+               desktopRepeatSettings: com.done.app.data.DesktopRepeatSettings? = null,
+               ddayRepo: com.done.app.data.DesktopDDayRepository? = null) {
     val tasks       by vm.tasks.collectAsState()
     val checklists  by vm.checklists.collectAsState()
     val ddays       by vm.ddays.collectAsState()
@@ -77,6 +95,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
     val categories  by vm.categories.collectAsState()
     val selectedCat by vm.selectedCategory.collectAsState()
     val filterDate  by vm.filterDate.collectAsState()
+    val statsFilter by vm.statsFilter.collectAsState()
     val isTodayMenu by vm.isTodayMenu.collectAsState()
     val isMemoMenu  by vm.isMemoMenu.collectAsState()
     val isUnassigned by vm.isCategoryUnassigned.collectAsState()
@@ -101,6 +120,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
     var detailTask         by remember { mutableStateOf<TaskModel?>(null) }
     var detailDDay         by remember { mutableStateOf<DDayModel?>(null) }
     var showAddDDay        by remember { mutableStateOf(false) }
+    var showAddEvent       by remember { mutableStateOf(false) }
     var editDDay           by remember { mutableStateOf<DDayModel?>(null) }
 
     // Top 고정 - StateFlow에서 collect (동기화 시 즉시 반영)
@@ -131,9 +151,10 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
     }
 
     // 메뉴 선택(탭/필터/카테고리) 변경 시 목록 최상단으로 스크롤
-    LaunchedEffect(filterDate, currentTab, selectedCat, isTodayMenu, isMemoMenu, isUnassigned) {
+    LaunchedEffect(filterDate, currentTab, selectedCat, isTodayMenu, isMemoMenu, isUnassigned, statsFilter) {
         listState.animateScrollToItem(0)
-        if (isTodayMenu || selectedCat != null || isMemoMenu || isUnassigned) { showSearchBar = false; vm.clearSearch() }
+        // 오늘/전체/미완료/완료/카테고리/미지정 사이 이동은 검색 유지 (메모 메뉴는 메모 본문 검색이라 따로)
+        if (isMemoMenu) { showSearchBar = false; vm.clearSearch() }
     }
 
     // Top 항목은 날짜범위(inViewRange) 필터만 우회, 탭(완료/미완료) 필터는 유지
@@ -163,8 +184,16 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
 
     // 검색 결과 (하위항목 포함 비동기 검색)
     var searchItems by remember { mutableStateOf<List<ListItem>?>(null) }
-    LaunchedEffect(searchQuery, tasks, checklists, ddays, expandedId, expItems) {
-        if (searchQuery.isBlank()) { searchItems = null; return@LaunchedEffect }
+    // 오늘 메뉴 검색: 오늘/금주/차주/3주간 묶음은 유지하고 각 묶음 안에서 검색어에 맞는 항목만 남김
+    // (체크리스트는 하위항목·하위항목 메모까지 봐야 해서 별도 계산)
+    var todayMatchClIds by remember { mutableStateOf<Set<Long>?>(null) }
+    // 오늘·카테고리·미지정 메뉴는 화면 구성을 유지한 채 그 안에서 검색 (scopedSearch)
+    val scopedSearch = isTodayMenu || selectedCat != null || isUnassigned
+    LaunchedEffect(searchQuery, scopedSearch, checklists) {
+        todayMatchClIds = if (scopedSearch && searchQuery.isNotBlank()) vm.searchChecklistIds(searchQuery) else null
+    }
+    LaunchedEffect(searchQuery, tasks, checklists, ddays, expandedId, expItems, scopedSearch) {
+        if (searchQuery.isBlank() || scopedSearch) { searchItems = null; return@LaunchedEffect }
         val q = searchQuery.lowercase()
         val result = mutableListOf<ListItem>()
         val matchDDs = ddays.filter { it.title.lowercase().contains(q) || it.note?.lowercase()?.contains(q) == true }
@@ -177,7 +206,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
         if (matchDDs.isEmpty() && matchCls.isEmpty() && matchTasks.isEmpty()) {
             result.add(ListItem.Section("검색 결과 없음"))
         } else {
-            if (matchDDs.isNotEmpty()) { result.add(ListItem.Section("D-Day")); matchDDs.forEach { result.add(ListItem.DDay(it)) } }
+            if (matchDDs.isNotEmpty()) { result.addDDaySections(matchDDs) }
             if (matchCls.isNotEmpty()) {
                 result.add(ListItem.Section("체크리스트"))
                 matchCls.forEach { cl ->
@@ -204,12 +233,16 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                 // 미지정: viewRange 적용 후 카테고리 없는 것만
                 val rangedTasks = vm.filteredTasks(tasks)   // inViewRange 적용됨
                 val rangedCls   = vm.filteredChecklists(checklists)
-                val uTasks = rangedTasks.filter { it.category == null && (!hideCompletedGlobal || !it.isDone) }
-                val uCls   = rangedCls.filter { it.category == null && (!hideCompletedGlobal || !it.isDone) }
-                val uDDays = ddays.filter { it.category == null && (!hideCompletedGlobal || !it.isDone) }
-                val uMemos = memos.filter { it.category == null }
+                // 미지정 메뉴 검색: 같은 구성 안에서 검색어에 맞는 항목만
+                val uq = searchQuery.trim().lowercase()
+                fun hit(title: String, note: String?) = uq.isEmpty() || title.lowercase().contains(uq) || note?.lowercase()?.contains(uq) == true
+                val uTasks = rangedTasks.filter { it.category == null && (!hideCompletedGlobal || !it.isDone) && hit(it.title, it.note) }
+                val uCls   = rangedCls.filter { it.category == null && (!hideCompletedGlobal || !it.isDone) &&
+                    (uq.isEmpty() || todayMatchClIds?.contains(it.id) == true) }
+                val uDDays = ddays.filter { it.category == null && (!hideCompletedGlobal || !it.isDone) && hit(it.title, it.note) }
+                val uMemos = memos.filter { it.category == null && (uq.isEmpty() || it.body.lowercase().contains(uq)) }
                 val result = mutableListOf<ListItem>()
-                if (uDDays.isNotEmpty()) { result.add(ListItem.Section("D-Day")); uDDays.forEach { result.add(ListItem.DDay(it)) } }
+                if (uDDays.isNotEmpty()) { result.addDDaySections(uDDays) }
                 if (uCls.isNotEmpty()) result.add(ListItem.Section("체크리스트"))
                 uCls.forEach { cl ->
                     val counts = itemCounts[cl.id]; val done = counts?.first ?: 0; val total = counts?.second ?: 0
@@ -223,20 +256,28 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                 }
                 if (uTasks.isNotEmpty()) { result.add(ListItem.Section("할 일")); uTasks.forEach { result.add(ListItem.Task(it)) } }
                 if (uMemos.isNotEmpty()) { result.add(ListItem.Section("메모")); uMemos.forEach { result.add(ListItem.Memo(it)) } }
-                if (result.isEmpty()) result.add(ListItem.Section("미지정 항목 없음"))
+                if (result.isEmpty()) result.add(ListItem.Section(if (uq.isEmpty()) "미지정 항목 없음" else "검색 결과 없음"))
                 result
             }
         }
-        searchQuery.isNotBlank() ->
+        searchQuery.isNotBlank() && !scopedSearch ->
             searchItems ?: listOf(ListItem.Section("검색 중…"))
         else -> {
-            val base = buildListItems(filteredTasks, filteredCls, sortOrder, expandedId, expItems,
-                vm = vm, isTodayMenu = isTodayMenu, itemCounts = itemCounts, ddays = filteredDDays,
+            // 오늘 메뉴에서 검색 중이면 입력 목록을 먼저 걸러서 묶음 구성
+            val tq = if (scopedSearch) searchQuery.trim().lowercase() else ""
+            val srcTasks = if (tq.isEmpty()) filteredTasks
+                else filteredTasks.filter { it.title.lowercase().contains(tq) || it.note?.lowercase()?.contains(tq) == true }
+            val srcCls = if (tq.isEmpty()) filteredCls
+                else todayMatchClIds?.let { ids -> filteredCls.filter { it.id in ids } } ?: emptyList()
+            val srcDDays = if (tq.isEmpty()) filteredDDays
+                else filteredDDays.filter { it.title.lowercase().contains(tq) || it.note?.lowercase()?.contains(tq) == true }
+            val base = buildListItems(srcTasks, srcCls, sortOrder, expandedId, expItems,
+                vm = vm, isTodayMenu = isTodayMenu, itemCounts = itemCounts, ddays = srcDDays,
                 topKey = topKey, hideCompletedToday = hideCompleted,
                 // 완료탭·캘린더 필터에서는 완료숨김 비적용
-                hideCompletedGlobal = if (currentTab == HomeTab.DONE || (filterDate != null && !isTodayMenu)) false else hideCompleted)
+                hideCompletedGlobal = if (currentTab == HomeTab.DONE || statsFilter != null || (filterDate != null && !isTodayMenu)) false else hideCompleted)
             if (selectedCat != null) {
-                val catMemos = memos.filter { it.category == selectedCat }
+                val catMemos = memos.filter { it.category == selectedCat && (tq.isEmpty() || it.body.lowercase().contains(tq)) }
                 if (catMemos.isNotEmpty()) {
                     base + listOf(ListItem.Section("메모")) + catMemos.map { ListItem.Memo(it) }
                 } else base
@@ -256,12 +297,12 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
     // 헤더에 표시할 제목 계산
     // 상단 타이틀 계산
     val headerTitle = when {
+        statsFilter != null          -> "통계 목록"
         isMemoMenu                   -> "메모"
         isUnassigned                 -> "미지정"
         isTodayMenu -> {
             val today = LocalDate.now()
-            val dow = today.dayOfWeek.getDisplayName(TextStyle.FULL, Locale.KOREAN)
-            val month = today.month.getDisplayName(TextStyle.SHORT, Locale.ENGLISH).uppercase()
+            val dow = DateUtil.koDow(today)
             "Today  ${today.monthValue}월 ${today.dayOfMonth}일 ($dow)"
         }
         filterDate != null -> filterDate!!.let {
@@ -275,7 +316,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
         currentTab == HomeTab.UNDONE -> "미완료"
         else                         -> "전체"
     }
-    val countResult = remember(tasks, checklists, ddays, rawDdays, memos, isTodayMenu, selectedCat, filterDate, isMemoMenu, isUnassigned, currentTab, searchQuery) {
+    val countResult = remember(tasks, checklists, ddays, rawDdays, memos, isTodayMenu, selectedCat, filterDate, isMemoMenu, isUnassigned, currentTab, searchQuery, statsFilter) {
         when {
             // 메모 메뉴 (탭 조건보다 먼저)
             isMemoMenu -> {
@@ -360,6 +401,25 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
     // ── 목록 영역 (항상 전체 크기 유지)
     Column(Modifier.fillMaxSize().background(AppColors.bg)) {
 
+        // ── 통계 목록 필터 배너 (해제하면 통계 화면으로 복귀)
+        statsFilter?.let { sf ->
+            Row(modifier = Modifier.fillMaxWidth()
+                .background(AppColors.primaryLight)
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.BarChart, null, modifier = Modifier.size(12.dp), tint = AppColors.primary)
+                Spacer(Modifier.width(6.dp))
+                Text("통계 · ${sf.label} 목록만 표시 중", style = AppType.caption, color = AppColors.primary,
+                    fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                TextButton(onClick = {
+                    vm.clearStatsFilter()
+                    onNavigate(NavScreen.STATS)
+                }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Text("해제", style = AppType.caption, color = AppColors.primary)
+                }
+            }
+        }
+
         // ── 날짜 필터 배너 (오늘 메뉴는 2섹션으로 표시하므로 배너 숨김)
         if (filterDate != null && !isTodayMenu) {
             Row(modifier = Modifier.fillMaxWidth()
@@ -383,7 +443,13 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
         Row(modifier = Modifier.fillMaxWidth()
             .padding(start = 24.dp, end = 20.dp, top = 24.dp, bottom = 4.dp),
             verticalAlignment = Alignment.Bottom) {
-            Text(headerTitle, style = AppType.heading, modifier = Modifier.weight(1f))
+            Text(headerTitle, style = AppType.heading)
+            // 오늘 메뉴: 구글 캘린더 일정 가져오기 (오늘 ~ 이후 3주간 범위)
+            if (isTodayMenu && ddayRepo != null) {
+                Spacer(Modifier.width(6.dp))
+                GcalImportButton(ddayRepo, syncManager)
+            }
+            Spacer(Modifier.weight(1f))
             if (countResult.isNotEmpty()) {
                 Text(countResult, style = AppType.heading.copy(
                     color = AppColors.textHint, fontSize = 13.sp))
@@ -514,7 +580,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                 verticalAlignment = Alignment.CenterVertically) {
                 // 완료숨김 토글 (캘린더 필터 중에는 숨김)
                 val isCalendarFilter = filterDate != null && !isTodayMenu
-                val showHideBtn = !isCalendarFilter && (isTodayMenu ||
+                val showHideBtn = statsFilter == null && !isCalendarFilter && (isTodayMenu ||
                     (!isMemoMenu &&
                      currentTab == HomeTab.ALL &&
                      filterDate == null))
@@ -562,8 +628,8 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                 }
                 IconTextButton(sortLabel, onClick = { vm.toggleSort() })
                 Spacer(Modifier.width(6.dp))
-                // 검색: 오늘/캘린더필터/미지정에서 숨김, 메모는 표시
-                val showSearch = !isTodayMenu && !isCalendarFilter && !isUnassigned
+                // 검색: 캘린더필터/미지정에서 숨김, 오늘(묶음 안에서 검색)·메모는 표시
+                val showSearch = !isCalendarFilter
                 if (showSearch) {
                     IconButton(onClick = { showSearchBar = !showSearchBar; if (!showSearchBar) vm.clearSearch() },
                         modifier = Modifier.size(28.dp)) {
@@ -575,6 +641,8 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                     IconTextButton("체크리스트", Icons.Default.Checklist, onClick = { showAddChecklist = true })
                     Spacer(Modifier.width(6.dp))
                     IconTextButton("D-Day", Icons.Default.Event, onClick = { showAddDDay = true })
+                    Spacer(Modifier.width(6.dp))
+                    IconTextButton("일정", Icons.Default.DateRange, onClick = { showAddEvent = true })
                     Spacer(Modifier.width(6.dp))
                 }
                 // 메모 추가 버튼 (메모 메뉴에서는 기본, 다른 메뉴에서도 표시)
@@ -611,6 +679,12 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
 
         // ── 검색바
         if (showSearchBar) {
+            // 검색바가 열리면 입력칸에 바로 커서가 가도록 포커스
+            val searchFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+            LaunchedEffect(Unit) {
+                kotlinx.coroutines.delay(50)
+                runCatching { searchFocus.requestFocus() }
+            }
             Row(modifier = Modifier.fillMaxWidth()
                 .background(AppColors.surfaceElevated)
                 .padding(horizontal = 16.dp, vertical = 4.dp),
@@ -620,8 +694,10 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                 androidx.compose.foundation.text.BasicTextField(
                     value = searchQuery,
                     onValueChange = { vm.setSearchQuery(it) },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).focusRequester(searchFocus),
                     singleLine = true,
+                    // 깜빡이는 커서 색 (기본값은 검정이라 어두운 테마에서 안 보였음)
+                    cursorBrush = androidx.compose.ui.graphics.SolidColor(AppColors.primary),
                     textStyle = AppType.body.copy(color = AppColors.textPrimary),
                     decorationBox = { inner ->
                         if (searchQuery.isEmpty()) Text("제목, 메모, 하위항목 검색…", style = AppType.body, color = AppColors.textHint)
@@ -643,7 +719,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp)) {
             items(items, key = { it.key }) { item ->
                 when (item) {
-                    is ListItem.Section      -> SectionHeaderRow(item.label)
+                    is ListItem.Section      -> SectionHeaderRow(item.label, item.collapseKey, item.collapsed, item.count)
                     is ListItem.Task         -> TaskRow(
                         task = item.task,
                         isSelected = vm.isTaskSelected(item.task.id),
@@ -653,7 +729,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                         onClick    = {
                             if (vm.hasSelection()) vm.toggleSelectTask(item.task.id)
                             else {
-                                detailDDay = null; showAddDDay = false; editDDay = null
+                                detailDDay = null; showAddDDay = false; showAddEvent = false; editDDay = null
                                 showAddChecklist = false; editChecklist = null
                                 showAddTask = false; editTask = null
                                 showMemoEditor = false
@@ -677,7 +753,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                         totalCount = item.totalCount, expanded = item.expanded,
                         isSelected = vm.isClSelected(item.cl.id),
                         categories = categories,
-                        onCheck    = { scope.launch { vm.toggleChecklist(item.cl); syncManager?.notifyChanged() } },
+                        onCheck    = { scope.launch { vm.toggleChecklist(item.cl).join(); syncManager?.notifyChanged() } },
                         onClick    = { if (vm.hasSelection()) vm.toggleSelectCl(item.cl.id) else vm.toggleExpand(item.cl.id) },
                         onLongClick = { vm.toggleSelectCl(item.cl.id) },
                         onEdit     = {
@@ -700,7 +776,9 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                         onCheck  = { vm.toggleChecklistItem(item.item); syncManager?.notifyChanged() },
                         onDelete = { vm.deleteChecklistItem(item.item); scope.launch { syncManager?.notifyChanged() } },
                         onMemoSave = { it, memo -> vm.updateItemMemo(it, memo); scope.launch { syncManager?.notifyChanged() } },
-                        exerciseMemo = checklists.find { it.id == item.item.checklistId }?.title == "주간운동"
+                        exerciseMemo = com.done.app.util.WeeklyExerciseCalc.isWeeklyExercise(checklists.find { it.id == item.item.checklistId }?.title),
+                        exerciseWeekDate = checklists.find { it.id == item.item.checklistId }?.let { it.startDate ?: it.dueDate },
+                        onExerciseSave = { it, memo -> vm.saveExerciseMemo(it, memo); scope.launch { syncManager?.notifyChanged() } }
                     )
                     is ListItem.ClInfo       -> ChecklistInfoRow(cl = item.cl)
                     is ListItem.ClEditButton -> ChecklistEditButtonRow(onClick = {
@@ -733,7 +811,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                                 // 기존 열린 패널/상세 모두 닫고 D-Day 상세 열기
                                 detailTask = null; showAddTask = false; editTask = null
                                 showAddChecklist = false; editChecklist = null
-                                showAddDDay = false; editDDay = null
+                                showAddDDay = false; showAddEvent = false; editDDay = null
                                 showMemoEditor = false
                                 detailDDay = item.dday
                             }
@@ -802,9 +880,16 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
 
     // ── 패널 오버레이 (목록 우측에 덮는 방식, Alignment.CenterEnd)
     val showChecklistPanel = showAddChecklist || editChecklist != null
-    val showDDayPanel      = showAddDDay || editDDay != null
+    val showDDayPanel      = showAddDDay || showAddEvent || editDDay != null
     val showMemoPanel      = showMemoEditor
     val anyPanelOpen       = showTaskPanel || showChecklistPanel || showDDayPanel || showMemoPanel
+
+    // 패널이 열리거나 닫힐 때 포커스를 먼저 해제 → 닫히는 패널 안 입력칸에 포커스가 남아
+    // 사라진 화면 요소로 이벤트가 가는 오류('unattached node') 방지
+    val panelFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
+    LaunchedEffect(showTaskPanel, showChecklistPanel, showDDayPanel, showMemoPanel) {
+        runCatching { panelFocusManager.clearFocus(force = true) }
+    }
 
     // 패널 충돌 해결: 체크리스트/D-Day/메모 패널이 열리면 할일 패널 닫기
     LaunchedEffect(showChecklistPanel, showDDayPanel, showMemoPanel) {
@@ -815,14 +900,14 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
     LaunchedEffect(showTaskPanel) {
         if (showTaskPanel) {
             showAddChecklist = false; editChecklist = null; editChecklistItems = emptyList()
-            showAddDDay = false; editDDay = null
+            showAddDDay = false; showAddEvent = false; editDDay = null
             showMemoEditor = false; editingMemo = null
         }
     }
     LaunchedEffect(showChecklistPanel) {
         if (showChecklistPanel) {
             showAddTask = false; editTask = null
-            showAddDDay = false; editDDay = null
+            showAddDDay = false; showAddEvent = false; editDDay = null
             showMemoEditor = false; editingMemo = null
         }
     }
@@ -837,7 +922,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
         if (showMemoPanel) {
             showAddTask = false; editTask = null
             showAddChecklist = false; editChecklist = null; editChecklistItems = emptyList()
-            showAddDDay = false; editDDay = null
+            showAddDDay = false; showAddEvent = false; editDDay = null
         }
     }
 
@@ -880,6 +965,12 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                 onAttachmentChanged = { vm.notifyAttachmentChanged() },
                 onDismiss = { showAddTask = false; editTask = null },
                 onSave = { t, _, detachOnly -> vm.saveTask(t, detachOnly); showAddTask = false; editTask = null; scope.launch { syncManager?.notifyChanged() } },
+                onSaveKeepOpen = { t, detachOnly ->
+                    val job = vm.saveTask(t, detachOnly)
+                    scope.launch { job.join(); syncManager?.notifyChanged() }
+                    job
+                },
+                onEventLinked = { id, eid -> vm.linkGoogleEvent(id, eid).invokeOnCompletion { scope.launch { syncManager?.notifyChanged() } } },
                 onDelete = { t, whole -> if (!t.isLocked) {
                     scope.launch {
                         val targets = if (whole) vm.taskGroupMembers(t) else listOf(t)
@@ -922,6 +1013,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                     java.awt.Cursor(java.awt.Cursor.W_RESIZE_CURSOR)))
             )
             ChecklistPanel(checklist = editChecklist, categories = categories,
+                allChecklists = rawChecklists,
                 panelWidth = panelWidth,
                 isExpanded = isPanelExpanded,
                 onToggleExpand = { togglePanelExpand() },
@@ -931,6 +1023,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                 dropbox = syncManager?.dropbox,
                 onAttachmentChanged = { vm.notifyAttachmentChanged() },
                 onDismiss = { showAddChecklist = false; editChecklist = null; editChecklistItems = emptyList() },
+                onRenameItems = { list -> vm.renameChecklistItems(list) },
                 onSave = { cl, addedTitles, deletedIds, detachOnly ->
                     val orig = editChecklist
                     if (orig == null) vm.saveNewChecklist(cl, addedTitles)
@@ -985,9 +1078,14 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                 panelWidth = panelWidth,
                 isExpanded = isPanelExpanded,
                 onToggleExpand = { togglePanelExpand() },
-                onDismiss = { showAddDDay = false; editDDay = null },
-                onSave = { d -> vm.saveDDay(d); showAddDDay = false; editDDay = null; scope.launch { syncManager?.notifyChanged() } },
-                onDelete = { d -> if (!d.isLocked) { vm.deleteDDay(d); showAddDDay = false; editDDay = null; scope.launch { syncManager?.notifyChanged() } } }
+                onDismiss = { showAddDDay = false; showAddEvent = false; editDDay = null },
+                asEvent = showAddEvent && editDDay == null,
+                onSave = { d ->
+                    vm.saveDDay(d); showAddDDay = false; showAddEvent = false; editDDay = null
+                    scope.launch { syncManager?.notifyChanged() }
+                    if (d.isEvent) vm.pushEventToCalendar(d) { scope.launch { syncManager?.notifyChanged() } }
+                },
+                onDelete = { d -> if (!d.isLocked) { vm.deleteDDay(d); showAddDDay = false; showAddEvent = false; editDDay = null; scope.launch { syncManager?.notifyChanged() } } }
             )
         }
     }
@@ -1071,7 +1169,7 @@ fun HomeScreen(vm: HomeViewModel, categoryRepo: CategoryRepository,
                     else -> false
                 }
             }
-            Text("선택한 ${selected.size}개 항목을 삭제할까요?" +
+            Text("선택한 ${selected.size}개 항목을 삭제할까요?\n휴지통으로 이동하며 30일 안에 복구할 수 있어요." +
                 if (hasRepeatInSelection) "\n반복 항목은 선택한 회차만 삭제됩니다." else "",
                 style = AppType.body)
         },
@@ -1154,13 +1252,18 @@ fun DueTag(dateStr: String?, timeStr: String? = null, startDateStr: String? = nu
 
 // ── 원형 체크박스 (스크린샷 스타일)
 @Composable
-fun CircleCheckbox(checked: Boolean, onCheckedChange: () -> Unit) {
+fun CircleCheckbox(checked: Boolean, onCheckedChange: () -> Unit, enabled: Boolean = true, half: Boolean = false) {
+    val halfColor = AppColors.primary
     Box(modifier = Modifier
         .size(20.dp)
         .clip(CircleShape)
-        .border(1.5.dp, if (checked) AppColors.primary else AppColors.textHint, CircleShape)
+        .border(1.5.dp, if (checked || half) AppColors.primary else AppColors.textHint, CircleShape)
         .background(if (checked) AppColors.primary else Color.Transparent, CircleShape)
-        .clickable(onClick = onCheckedChange),
+        .then(if (half && !checked) Modifier.drawBehind {
+            // 진행 중: 왼쪽 반원 채움
+            drawArc(color = halfColor, startAngle = 90f, sweepAngle = 180f, useCenter = true)
+        } else Modifier)
+        .clickable(enabled = enabled, onClick = onCheckedChange),
         contentAlignment = Alignment.Center) {
         if (checked) Icon(Icons.Default.Check, null, modifier = Modifier.size(11.dp), tint = Color.White)
     }
@@ -1310,12 +1413,32 @@ fun TaskDetailPanel(task: TaskModel, categories: List<String>,
 }
 
 // ── 섹션 헤더
-@Composable fun SectionHeaderRow(label: String) {
-    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 12.dp),
+@Composable fun SectionHeaderRow(label: String, collapseKey: String? = null, collapsed: Boolean = false, count: Int = 0) {
+    Row(modifier = Modifier.fillMaxWidth()
+            .then(if (collapseKey != null) Modifier.clip(RoundedCornerShape(6.dp)).clickable { TodayCollapse.toggle(collapseKey) } else Modifier)
+            .padding(horizontal = 4.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically) {
+        // 접을 수 있는 섹션(오늘 메뉴의 금주/차주/3주간/지연/현지): 화살표 + 접혔을 때 개수
+        if (collapseKey != null) {
+            Icon(if (collapsed) Icons.Default.KeyboardArrowRight else Icons.Default.KeyboardArrowDown, null,
+                tint = AppColors.textSecondary, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(2.dp))
+        }
+        if (label.startsWith("오늘  ")) {
+            // 오늘 섹션: 오늘 날짜 부분을 강조색으로
+            val head = "오늘"; val dateTxt = label.removePrefix("오늘")
+            Text(androidx.compose.ui.text.buildAnnotatedString {
+                withStyle(androidx.compose.ui.text.SpanStyle(color = AppColors.textSecondary)) { append(head) }
+                withStyle(androidx.compose.ui.text.SpanStyle(color = AppColors.primary)) { append(dateTxt) }
+            }, style = AppType.label.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold))
+        } else
         Text(label.uppercase(),
             style = AppType.label.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold,
                 color = AppColors.textSecondary))
+        if (collapseKey != null && collapsed && count > 0) {
+            Spacer(Modifier.width(6.dp))
+            Text("$count", style = AppType.label.copy(fontSize = 11.sp, color = AppColors.primary))
+        }
         Spacer(Modifier.width(10.dp))
         Box(Modifier.weight(1f).height(1.dp).background(AppColors.border))
     }
@@ -1432,7 +1555,7 @@ fun TaskDetailPanel(task: TaskModel, categories: List<String>,
     isTop: Boolean = false, onTop: () -> Unit = {},
     attachmentRepo: com.done.app.data.DesktopAttachmentRepository? = null,
     attachmentTick: Long = 0L) {
-    val overdue = !cl.isDone && DateUtil.isOverdue(cl.dueDate)
+    val overdue = !cl.isDone && DateUtil.isOverdue(cl.dueDate, cl.dueTime)
     val bg = when { isSelected -> AppColors.selectedBg; else -> Color.Transparent }
     val catClr = cl.category?.let { catColor(categories, it) }
     Row(modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)
@@ -1500,9 +1623,11 @@ fun TaskDetailPanel(task: TaskModel, categories: List<String>,
             }
             Spacer(Modifier.width(4.dp))
         }
-        // 마감일 태그
-        DueTag(cl.dueDate, null, cl.startDate, cl.isDone)
-        Spacer(Modifier.width(4.dp))
+        // 마감일 태그 (주간운동은 이름에 주차가 있어 기간 칩 생략)
+        if (!com.done.app.util.WeeklyExerciseCalc.isWeeklyExercise(cl.title)) {
+            DueTag(cl.dueDate, cl.dueTime, cl.startDate, cl.isDone)
+            Spacer(Modifier.width(4.dp))
+        }
         // 첨부파일 클립 아이콘
         if (attachmentRepo != null) {
             var hasAttach by remember(cl.id) { mutableStateOf(false) }
@@ -1552,7 +1677,7 @@ fun TaskDetailPanel(task: TaskModel, categories: List<String>,
             if (!cl.dueDate.isNullOrBlank()) {
                 val fmt  = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd")
                 val disp = java.time.format.DateTimeFormatter.ofPattern("M/d")
-                val overdue = DateUtil.isOverdue(cl.dueDate, null)
+                val overdue = DateUtil.isOverdue(cl.dueDate, cl.dueTime)
                 val label = runCatching { java.time.LocalDate.parse(cl.dueDate, fmt).format(disp) }.getOrElse { cl.dueDate!! }
                 val bgColor  = if (overdue) AppColors.overdueBg else AppColors.dueBg
                 val txtColor = if (overdue) AppColors.overdueText else AppColors.dueText
@@ -1596,56 +1721,66 @@ fun TaskDetailPanel(task: TaskModel, categories: List<String>,
 }
 
 // ── 체크리스트 하위항목
-@Composable fun ChecklistSubRow(item: ChecklistItemModel, onCheck: () -> Unit, onDelete: () -> Unit, onMemoSave: (ChecklistItemModel, String?) -> Unit = { _, _ -> }, exerciseMemo: Boolean = false) {
+@Composable fun ChecklistSubRow(item: ChecklistItemModel, onCheck: () -> Unit, onDelete: () -> Unit, onMemoSave: (ChecklistItemModel, String?) -> Unit = { _, _ -> }, exerciseMemo: Boolean = false,
+                                exerciseWeekDate: String? = null, onExerciseSave: (ChecklistItemModel, String) -> Unit = { _, _ -> }) {
     var editingMemo by remember(item.id) { mutableStateOf(false) }
     var memoText by remember(item.id) { mutableStateOf(item.memo ?: "") }
     var hasFocusedOnce by remember(item.id) { mutableStateOf(false) }
     val focusRequester = remember { androidx.compose.ui.focus.FocusRequester() }
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+    val memoScope = rememberCoroutineScope()
     var showExercisePicker by remember { mutableStateOf(false) }
 
-    fun saveMemo() {
-        val trimmed = memoText.take(20)
-        if (trimmed != (item.memo ?: "")) onMemoSave(item, trimmed.ifBlank { null })
-        editingMemo = false
+    // 주간운동은 체크하려면 운동 기록(메모)을 먼저 입력 → 저장하면 자동으로 완료 체크
+    val doCheck: () -> Unit = { if (exerciseMemo && !item.isDone) showExercisePicker = true else onCheck() }
+
+    // 포커스를 잃으면 메모는 즉시 저장하고, 입력칸을 없애는 화면 전환만 다음 프레임으로 미룸
+    // (포커스·클릭 이벤트 처리 도중에 입력칸을 없애면 'unattached node' 오류가 남)
+    fun saveMemoLater() {
+        if (!hasFocusedOnce) return           // 중복 저장 방지
         hasFocusedOnce = false
+        val trimmed = memoText.take(27)
+        if (trimmed != (item.memo ?: "")) onMemoSave(item, trimmed.ifBlank { null })
+        memoScope.launch { kotlinx.coroutines.yield(); editingMemo = false }
     }
 
     Row(modifier = Modifier.fillMaxWidth()
         .padding(start = 28.dp, end = 4.dp, top = 1.dp, bottom = 1.dp)
         .clip(RoundedCornerShape(8.dp))
         .background(AppColors.surface)
-        .then(if (!editingMemo) Modifier.clickable(onClick = onCheck) else Modifier)
+        .clickable(enabled = !editingMemo, onClick = doCheck)   // 모디파이어 구조를 바꾸지 않고 활성 여부만 전환
         .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        CircleCheckbox(checked = item.isDone, onCheckedChange = onCheck)
+        CircleCheckbox(checked = item.isDone, onCheckedChange = doCheck)
         Spacer(Modifier.width(10.dp))
-        Text(item.title, style = AppType.body,
+        // 제목이 먼저 자리를 잡고, 메모는 남는 폭에서 한 줄로 표시(넘치면 …)
+        Text(item.title, style = AppType.body, maxLines = 1,
             color = if (item.isDone) AppColors.textDone else AppColors.textSecondary,
             textDecoration = if (item.isDone) TextDecoration.LineThrough else null)
 
         if (editingMemo) {
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.weight(1f))   // 입력칸을 우측 끝으로
             Box(
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.widthIn(min = 80.dp, max = 300.dp)   // 최대 27자 정도까지만
                     .background(AppColors.surfaceElevated, RoundedCornerShape(4.dp))
                     .padding(horizontal = 6.dp, vertical = 3.dp)
             ) {
                 androidx.compose.foundation.text.BasicTextField(
                     value = memoText,
-                    onValueChange = { if (it.length <= 20) memoText = it },
+                    onValueChange = { if (it.length <= 27) memoText = it },
                     textStyle = AppType.caption.copy(color = AppColors.textPrimary),
                     singleLine = true,
                     cursorBrush = androidx.compose.ui.graphics.SolidColor(AppColors.primary),
-                    modifier = Modifier.fillMaxWidth().focusRequester(focusRequester)
+                    modifier = Modifier.focusRequester(focusRequester)
                         .onFocusChanged { fs ->
                             if (fs.isFocused) {
                                 hasFocusedOnce = true
                             } else if (hasFocusedOnce) {
-                                saveMemo()
+                                saveMemoLater()
                             }
                         },
                     keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Done),
-                    keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = { saveMemo() })
+                    keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = { focusManager.clearFocus() })   // 포커스 해제 → onFocusChanged에서 저장
                 )
             }
             LaunchedEffect(editingMemo) {
@@ -1672,7 +1807,8 @@ fun TaskDetailPanel(task: TaskModel, categories: List<String>,
             ) {
                 Text(
                     if (!item.memo.isNullOrBlank()) "· ${item.memo}" else "+메모",
-                    style = AppType.caption,
+                    style = AppType.caption, maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                     color = if (!item.memo.isNullOrBlank()) AppColors.textHint else AppColors.textHint.copy(alpha = 0.6f)
                 )
             }
@@ -1682,10 +1818,12 @@ fun TaskDetailPanel(task: TaskModel, categories: List<String>,
     if (showExercisePicker) {
         ExerciseMemoDialog(
             initial = item.memo,
+            weekDate = exerciseWeekDate,
             onDismiss = { showExercisePicker = false },
             onSave = { memo ->
                 showExercisePicker = false
-                if (memo != (item.memo ?: "")) onMemoSave(item, memo.ifBlank { null })
+                if (memo.isBlank()) { if (!item.memo.isNullOrBlank() || item.isDone) onExerciseSave(item, "") }
+                else if (memo != (item.memo ?: "") || !item.isDone) onExerciseSave(item, memo)
             }
         )
     }
@@ -1781,6 +1919,13 @@ fun buildListItems(
             result.add(ListItem.ClAttachments(cl))  // 하위항목 맨 마지막에 첨부파일
         }
     }
+    fun addMixed(item: Any) {
+        when (item) {
+            is TaskModel -> result.add(makeTask(item))
+            is ChecklistModel -> addCl(item)
+            is com.done.app.model.DDayModel -> result.add(ListItem.DDay(item))
+        }
+    }
     // ── 오늘 메뉴: 2섹션
     if (isTodayMenu && vm != null) {
         fun <T> sortSection(list: List<T>, key: (T) -> String?): List<T> {
@@ -1855,11 +2000,19 @@ fun buildListItems(
 
         val todayTasks = vm.todayTasks(tasks).filter { taskTopKey(it.id) != topKey && (!hideCompletedToday || !it.isDone) }
         val todayCls   = vm.todayChecklists(cls).filter { clTopKey(it.id) != topKey && (!hideCompletedToday || !it.isDone) }
-        val todayDDs   = vm.todayDDays(ddays)
+        // 완료숨김: 완료 체크한 D-Day, 종료된(또는 완료 체크한) 일정도 할일과 같은 규칙으로 숨김
+        //  (완료숨김 꺼짐이면 D-Day는 당일까지, 일정은 종료일 자정까지 체크된 채로 표시)
+        val nowDt = java.time.LocalDateTime.now()
+        fun evDone(e: com.done.app.model.DDayModel) = e.isDone || e.eventState(nowDt) == 2
+        val todayDDs   = vm.todayDDays(ddays).filter { !hideCompletedToday || !it.isDone }
+        val todayEvs   = vm.todayEvents(ddays).filter { !hideCompletedToday || !evDone(it) }
+        val weekEvs    = vm.thisWeekEvents(ddays).filter { !hideCompletedToday || !evDone(it) }
+        val nextEvs    = vm.nextWeekEvents(ddays).filter { !hideCompletedToday || !evDone(it) }
+        val n3Evs      = vm.next3WeeksEvents(ddays).filter { !hideCompletedToday || !evDone(it) }
         val weekTasks  = vm.thisWeekTasks(tasks).filter { taskTopKey(it.id) != topKey && (!hideCompletedToday || !it.isDone) }
         val weekCls    = vm.thisWeekChecklists(cls).filter { clTopKey(it.id) != topKey && (!hideCompletedToday || !it.isDone) }
         result.add(ListItem.Section(vm.todaySectionTitle()))
-        if (todayTasks.isEmpty() && todayCls.isEmpty() && todayDDs.isEmpty()) result.add(ListItem.Section("  없음", "empty_today"))
+        if (todayTasks.isEmpty() && todayCls.isEmpty() && todayDDs.isEmpty() && todayEvs.isEmpty()) result.add(ListItem.Section("  없음", "empty_today"))
         else if (sort == SortOrder.BY_TYPE_ASC) {
             // BY_TYPE_ASC 오늘 섹션 전용: D-Day 먼저, 이후 할일+체크리스트 통합 시각순
             val now = java.time.LocalDateTime.now()
@@ -1886,6 +2039,8 @@ fun buildListItems(
             todayCls.forEach { c ->
                 combined.add(TodayItem(null, c.id, false, c))
             }
+            // 일정: 시작시간 기준으로 할일과 함께 시각순 (시간 없으면 종일 → 맨 뒤)
+            todayEvs.forEach { e -> combined.add(TodayItem(e.dispStartTime, e.id, false, e)) }
 
             // 정렬: 시각 지난 것 먼저, 그 안에서도 시각 오름차순 → 나머지 시각 오름차순(없으면 맨 뒤)
             val sorted = combined.sortedWith(
@@ -1897,44 +2052,48 @@ fun buildListItems(
                 when (val item = ti.item) {
                     is TaskModel -> result.add(ListItem.Task(item, isTimedOverdue = ti.isTimedOverdue))
                     is ChecklistModel -> addCl(item)
+                    is com.done.app.model.DDayModel -> result.add(ListItem.DDay(item))
                 }
             }
-        } else addSection(todayTasks, todayCls, todayDDs)
+        } else addSection(todayTasks, todayCls, todayDDs + todayEvs)
         // 오늘이 일요일이면 금주 섹션 숨김
         if (java.time.LocalDate.now().dayOfWeek != java.time.DayOfWeek.SUNDAY) {
-            result.add(ListItem.Section(vm.thisWeekSectionTitle()))
-            if (weekTasks.isEmpty() && weekCls.isEmpty()) result.add(ListItem.Section("  없음", "empty_week"))
+            result.add(ListItem.Section(vm.thisWeekSectionTitle(), "week", collapseKey = "week"))
+            if (weekTasks.isEmpty() && weekCls.isEmpty() && weekEvs.isEmpty()) result.add(ListItem.Section("  없음", "empty_week"))
             else if (sort == SortOrder.BY_TYPE_ASC) {
                 val wMixed = (weekTasks.map { (it.dueDate ?: "9999-99-99") to (it as Any) } +
-                              weekCls.map   { (it.dueDate ?: "9999-99-99") to (it as Any) })
-                    .sortedWith(compareBy({ it.first }, { if (it.second is TaskModel) (it.second as TaskModel).id else (it.second as ChecklistModel).id }))
-                wMixed.forEach { (_, item) -> if (item is TaskModel) result.add(makeTask(item)) else addCl(item as ChecklistModel) }
-            } else addSection(weekTasks, weekCls)
+                              weekCls.map   { (it.dueDate ?: "9999-99-99") to (it as Any) } +
+                              weekEvs.map   { it.dispStart to (it as Any) })
+                    .sortedWith(compareBy({ it.first }, { idOfAny(it.second) }))
+                wMixed.forEach { (_, item) -> addMixed(item) }
+            } else addSection(weekTasks, weekCls, weekEvs)
         }
 
         // 차주 섹션
         val nextWeekTasks = vm.nextWeekTasks(tasks).filter { taskTopKey(it.id) != topKey && (!hideCompletedToday || !it.isDone) }
         val nextWeekCls   = vm.nextWeekChecklists(cls).filter { clTopKey(it.id) != topKey && (!hideCompletedToday || !it.isDone) }
-        result.add(ListItem.Section(vm.nextWeekSectionTitle()))
-        if (nextWeekTasks.isEmpty() && nextWeekCls.isEmpty()) result.add(ListItem.Section("  없음", "empty_nw"))
+        result.add(ListItem.Section(vm.nextWeekSectionTitle(), "nextweek", collapseKey = "nextweek"))
+        if (nextWeekTasks.isEmpty() && nextWeekCls.isEmpty() && nextEvs.isEmpty()) result.add(ListItem.Section("  없음", "empty_nw"))
         else if (sort == SortOrder.BY_TYPE_ASC) {
             val nwMixed = (nextWeekTasks.map { (it.dueDate ?: "9999-99-99") to (it as Any) } +
-                           nextWeekCls.map   { (it.dueDate ?: "9999-99-99") to (it as Any) })
-                .sortedWith(compareBy({ it.first }, { if (it.second is TaskModel) (it.second as TaskModel).id else (it.second as ChecklistModel).id }))
-            nwMixed.forEach { (_, item) -> if (item is TaskModel) result.add(makeTask(item)) else addCl(item as ChecklistModel) }
-        } else addSection(nextWeekTasks, nextWeekCls)
+                           nextWeekCls.map   { (it.dueDate ?: "9999-99-99") to (it as Any) } +
+                           nextEvs.map       { it.dispStart to (it as Any) })
+                .sortedWith(compareBy({ it.first }, { idOfAny(it.second) }))
+            nwMixed.forEach { (_, item) -> addMixed(item) }
+        } else addSection(nextWeekTasks, nextWeekCls, nextEvs)
 
         // 이후 3주간 섹션
         val n3wTasks = vm.next3WeeksTasks(tasks).filter { taskTopKey(it.id) != topKey && (!hideCompletedToday || !it.isDone) }
         val n3wCls   = vm.next3WeeksChecklists(cls).filter { clTopKey(it.id) != topKey && (!hideCompletedToday || !it.isDone) }
-        result.add(ListItem.Section(vm.next3WeeksSectionTitle()))
-        if (n3wTasks.isEmpty() && n3wCls.isEmpty()) result.add(ListItem.Section("  없음", "empty_n3w"))
+        result.add(ListItem.Section(vm.next3WeeksSectionTitle(), "n3w", collapseKey = "n3w"))
+        if (n3wTasks.isEmpty() && n3wCls.isEmpty() && n3Evs.isEmpty()) result.add(ListItem.Section("  없음", "empty_n3w"))
         else if (sort == SortOrder.BY_TYPE_ASC) {
             val n3Mx = (n3wTasks.map { (it.dueDate ?: "9999-99-99") to (it as Any) } +
-                        n3wCls.map   { (it.dueDate ?: "9999-99-99") to (it as Any) })
-                .sortedWith(compareBy({ it.first }, { if (it.second is TaskModel) (it.second as TaskModel).id else (it.second as ChecklistModel).id }))
-            n3Mx.forEach { (_, item) -> if (item is TaskModel) result.add(makeTask(item)) else addCl(item as ChecklistModel) }
-        } else addSection(n3wTasks, n3wCls)
+                        n3wCls.map   { (it.dueDate ?: "9999-99-99") to (it as Any) } +
+                        n3Evs.map    { it.dispStart to (it as Any) })
+                .sortedWith(compareBy({ it.first }, { idOfAny(it.second) }))
+            n3Mx.forEach { (_, item) -> addMixed(item) }
+        } else addSection(n3wTasks, n3wCls, n3Evs)
 
         // 최근 1주간 지연 (마감일 지났고 최근 7일 이내, 항상 미완료만)
         // BY_TYPE_ASC 시 오늘 날짜+시각만 지난 것은 오늘 섹션에서 처리 → 지연 섹션 제외
@@ -1950,11 +2109,18 @@ fun buildListItems(
         }
         val overdueTasks = vm.overdueTasks(tasks).filter { taskTopKey(it.id) != topKey && !isTimedOverdueOnly(it) }
         val overdueCls   = vm.overdueChecklists(cls).filter { clTopKey(it.id) != topKey }
-        result.add(ListItem.Section(vm.overdueSectionTitle()))
+        result.add(ListItem.Section(vm.overdueSectionTitle(), "overdue", collapseKey = "overdue"))
         if (overdueTasks.isEmpty() && overdueCls.isEmpty()) result.add(ListItem.Section("  없음", "empty_overdue"))
         else addSection(overdueTasks, overdueCls)
 
-        return result
+        // 현지 일정: 기기 시간대와 시차가 있는 (현지) 일정 30일치를 현지 시각 순으로 (있을 때만)
+        val localEvs = vm.localEvents(ddays).filter { !hideCompletedToday || !evDone(it) }
+        if (localEvs.isNotEmpty()) {
+            result.add(ListItem.Section(vm.localSectionTitle(), "local", collapseKey = "local"))
+            localEvs.forEach { result.add(ListItem.DDay(it)) }
+        }
+
+        return applyTodayCollapse(result)
     }
 
     when (sort) {
@@ -1962,7 +2128,7 @@ fun buildListItems(
             val today = java.time.LocalDate.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd"))
             val ddSorted = effectiveDdays.filter { it.dday >= today }.sortedBy { it.dday } +
                            ddays.filter { it.dday < today }.sortedByDescending { it.dday }
-            if (ddSorted.isNotEmpty()) { result.add(ListItem.Section("D-Day")); ddSorted.forEach { d -> result.add(ListItem.DDay(d)) } }
+            if (ddSorted.isNotEmpty()) { result.addDDaySections(ddSorted) }
             effectiveCls.sortedWith(compareByDescending<com.done.app.model.ChecklistModel> { dueDateKeyDesc(it.dueDate) }.thenBy { it.id }).let {
                 if (it.isNotEmpty()) { result.add(ListItem.Section("체크리스트")); it.forEach { c -> addCl(c) } }
             }
@@ -1974,7 +2140,7 @@ fun buildListItems(
             val today = java.time.LocalDate.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd"))
             val ddSorted = effectiveDdays.filter { it.dday >= today }.sortedWith(compareBy<com.done.app.model.DDayModel> { it.dday }.thenBy { it.id }) +
                            effectiveDdays.filter { it.dday < today }.sortedWith(compareBy<com.done.app.model.DDayModel> { it.dday }.thenBy { it.id })
-            if (ddSorted.isNotEmpty()) { result.add(ListItem.Section("D-Day")); ddSorted.forEach { d -> result.add(ListItem.DDay(d)) } }
+            if (ddSorted.isNotEmpty()) { result.addDDaySections(ddSorted) }
             effectiveCls.sortedWith(compareBy<com.done.app.model.ChecklistModel> { dueDateKey(it.dueDate) }.thenBy { it.id }).let {
                 if (it.isNotEmpty()) { result.add(ListItem.Section("체크리스트")); it.forEach { c -> addCl(c) } }
             }
@@ -2328,19 +2494,27 @@ fun MemoEditorDialog(
     )
 }
 
+
 // ── 주간운동 하위항목 메모 선택 다이얼로그 (요일/운동종류/분량/단위)
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun ExerciseMemoDialog(initial: String?, onDismiss: () -> Unit, onSave: (String) -> Unit) {
+fun ExerciseMemoDialog(initial: String?, weekDate: String? = null, onDismiss: () -> Unit, onSave: (String) -> Unit) {
     val days  = listOf("월", "화", "수", "목", "금", "토", "일")
     val kinds = listOf("등산", "걷기", "러닝머신", "실내자전거", "자전거", "MTB", "골프", "근력", "직접입력")
     val units = listOf("Km", "시간", "분", "회", "없음")
 
-    // 기존 메모 파싱: "월 등산 5.5Km" / "월 등산 5.5" 형식 (단위 생략 가능)
+    // 기존 메모 파싱: "26.11.08(일)·자전거·20Km" 또는 옛 형식 "월·등산·5.5Km" (단위 생략 가능)
     val parsed = initial?.let {
-        Regex("""^(월|화|수|목|금|토|일)[· ](.+?)(?:[· ](\d+(?:\.\d+)?)(Km|시간|분|회)?)?$""").find(it)
+        Regex("""^(?:\d{2}\.\d{1,2}\.\d{1,2}\()?(월|화|수|목|금|토|일)\)?[· ](.+?)(?:[· ](\d+(?:\.\d+)?)(Km|시간|분|회)?)?$""").find(it)
     }
-    var day    by remember { mutableStateOf(parsed?.groupValues?.get(1) ?: "월") }
+    // 요일 기본값은 오늘 요일. 날짜는 이 체크리스트가 속한 주(월~일)에서 고른 요일의 날짜
+    val today = java.time.LocalDate.now()
+    var day    by remember { mutableStateOf(parsed?.groupValues?.get(1) ?: DateUtil.koDow(today)) }
+    val weekMonday = remember(weekDate) {
+        val base = weekDate?.let { runCatching { java.time.LocalDate.parse(it) }.getOrNull() } ?: today
+        base.minusDays((base.dayOfWeek.value - 1).toLong())
+    }
+    fun dateLabel(d: String): String = d   // 메모 형식: 요일·운동·거리 (날짜 없음)
     val parsedKind = parsed?.groupValues?.get(2)
     var kind   by remember { mutableStateOf(
         if (parsedKind != null && parsedKind in kinds) parsedKind else if (parsedKind != null) "직접입력" else "걷기") }
@@ -2425,7 +2599,7 @@ fun ExerciseMemoDialog(initial: String?, onDismiss: () -> Unit, onSave: (String)
                 val kindPart = if (kind == "직접입력") customKind.ifBlank { "?" } else kind
                 val amountPart = if (unit == "없음" || amountText.toDoubleOrNull() == null) ""
                                  else "·${fmtAmount(amountText)}${if (unit == "없음") "" else unit}"
-                Text("미리보기: $day·$kindPart$amountPart", style = AppType.caption, color = AppColors.textHint)
+                Text("미리보기: ${dateLabel(day)}·$kindPart$amountPart", style = AppType.caption, color = AppColors.textHint)
             }
         },
         confirmButton = {
@@ -2434,7 +2608,7 @@ fun ExerciseMemoDialog(initial: String?, onDismiss: () -> Unit, onSave: (String)
                 if (kindText.isNotBlank()) {
                     val amountPart = if (unit == "없음" || amountText.toDoubleOrNull() == null) ""
                                      else "·${fmtAmount(amountText)}$unit"
-                    onSave("$day·$kindText$amountPart")
+                    onSave("${dateLabel(day)}·$kindText$amountPart")
                 }
             }, colors = ButtonDefaults.buttonColors(containerColor = AppColors.primary)) {
                 Text("저장", color = Color.White)
@@ -2447,4 +2621,91 @@ fun ExerciseMemoDialog(initial: String?, onDismiss: () -> Unit, onSave: (String)
             }
         }
     )
+}
+
+
+/** 오늘 메뉴 상단의 구글 캘린더 일정 가져오기 버튼 + 결과 표시 (몇 초 뒤 사라짐) */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun GcalImportButton(ddayRepo: com.done.app.data.DesktopDDayRepository,
+                             syncManager: com.done.app.data.DesktopSyncManager?) {
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var msg by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(msg) { if (msg != null && !busy) { kotlinx.coroutines.delay(4000); msg = null } }
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 3.dp)) {
+        TooltipArea(tooltip = {
+            Surface(shape = RoundedCornerShape(4.dp), color = AppColors.surfaceElevated, shadowElevation = 2.dp) {
+                Text("구글 캘린더 일정 가져오기 (오늘~3주간)", style = AppType.caption,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+            }
+        }) {
+            Box(Modifier.size(22.dp).clip(RoundedCornerShape(4.dp))
+                .clickable(enabled = !busy) {
+                    val svc = com.done.app.data.GoogleCalendar.service
+                    if (!svc.isConnected) { msg = "설정에서 구글 캘린더를 먼저 연결해주세요"; return@clickable }
+                    busy = true; msg = "가져오는 중…"
+                    scope.launch {
+                        // 다른 기기에서 이미 가져온 일정과 겹치지 않도록 먼저 내려받기
+                        runCatching { syncManager?.syncFromDropbox() }
+                        val r = com.done.app.data.GoogleCalendar.importEvents(ddayRepo)
+                        busy = false
+                        msg = r.fold(
+                            onSuccess = { res ->
+                                if (res.added + res.updated > 0) syncManager?.notifyChanged()
+                                when {
+                                    res.total == 0 -> "가져올 일정이 없어요"
+                                    res.added + res.updated == 0 -> "새로 가져올 일정이 없어요 (${res.total}건 확인)"
+                                    else -> "추가 ${res.added}건 · 변경 ${res.updated}건"
+                                }
+                            },
+                            onFailure = { it.message ?: "가져오기 실패" })
+                    }
+                },
+                contentAlignment = Alignment.Center) {
+                Icon(Icons.Default.CloudDownload, contentDescription = "구글 캘린더 일정 가져오기",
+                    tint = if (busy) AppColors.textHint else AppColors.primary, modifier = Modifier.size(16.dp))
+            }
+        }
+        msg?.let {
+            Spacer(Modifier.width(6.dp))
+            Text(it, style = AppType.caption, color = AppColors.textSecondary)
+        }
+    }
+}
+
+
+// ── 오늘 메뉴 섹션 접기 (금주/차주/3주간/지연/현지) — 접힘 상태는 설정에 저장해 다음 실행에도 유지
+object TodayCollapse {
+    private val prefs = java.util.prefs.Preferences.userRoot().node("com/done/todomgr/ui")
+    private const val KEY = "todayCollapsed"
+    var collapsed by androidx.compose.runtime.mutableStateOf(
+        prefs.get(KEY, "").split(",").filter { it.isNotBlank() }.toSet())
+        private set
+    fun isCollapsed(k: String) = k in collapsed
+    fun toggle(k: String) {
+        collapsed = if (k in collapsed) collapsed - k else collapsed + k
+        runCatching { prefs.put(KEY, collapsed.joinToString(",")); prefs.flush() }
+    }
+}
+
+/** 접힌 섹션의 항목은 빼고, 헤더에 접힘 여부·항목 수(체크리스트 하위 행 제외)를 담음 */
+internal fun applyTodayCollapse(list: List<ListItem>): List<ListItem> {
+    val out = mutableListOf<ListItem>()
+    var i = 0
+    while (i < list.size) {
+        val it0 = list[i]
+        if (it0 is ListItem.Section && it0.collapseKey != null) {
+            // 다음 "진짜" 섹션 헤더까지가 이 섹션 (빈 표시 "없음" 은 섹션 내용으로 취급)
+            var j = i + 1
+            while (j < list.size && !(list[j] is ListItem.Section && !(list[j] as ListItem.Section).keyId.startsWith("empty_"))) j++
+            val body = list.subList(i + 1, j)
+            val cnt = body.count { it is ListItem.Task || it is ListItem.ClHeader || it is ListItem.DDay || it is ListItem.Memo }
+            val c = TodayCollapse.isCollapsed(it0.collapseKey)
+            out.add(it0.copy(collapsed = c, count = cnt))
+            if (!c) out.addAll(body)
+            i = j
+        } else { out.add(it0); i++ }
+    }
+    return out
 }
