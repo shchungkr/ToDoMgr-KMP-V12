@@ -1,7 +1,11 @@
 package com.done.app
 
 import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.window.Window
+import androidx.compose.ui.window.Tray
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
@@ -51,7 +55,21 @@ fun main() {
     runApp(appDir)
 }
 
-private fun runApp(appDir: File) = application {
+// ── 오류 기록: appDir/error.log 에 시각과 스택트레이스를 남김 (최근 1MB 유지)
+private fun logError(appDir: File, where: String, e: Throwable) {
+    runCatching {
+        val f = File(appDir, "error.log")
+        if (f.exists() && f.length() > 1_000_000L) f.writeText("")
+        val sw = java.io.StringWriter(); e.printStackTrace(java.io.PrintWriter(sw))
+        f.appendText("==== ${java.time.LocalDateTime.now()} [$where] (v${appVersion()})\n$sw\n")
+    }
+}
+private fun appVersion(): String = System.getProperty("todomgr.version") ?: "?"
+
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+private fun runApp(appDir: File) {
+    // ※ DB·저장소·동기화 등 초기화는 화면(application) 밖에서 한 번만 실행.
+    //   (화면 상태가 바뀌어 다시 그려질 때마다 초기화가 반복되면 화면이 깜빡이고 연결이 새로 생김)
 
     val dbFile = File(appDir, "todo.db")
     val isNew  = !dbFile.exists()
@@ -110,6 +128,9 @@ private fun runApp(appDir: File) = application {
         } catch (_: Exception) { }
         try { driver.execute(null, "ALTER TABLE checklists ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)
         } catch (_: Exception) { }
+        // googleEventId 컬럼 추가 (구글 캘린더 연동) — .sq 선언 순서상 맨 끝이므로 ALTER와 일치
+        try { driver.execute(null, "ALTER TABLE tasks ADD COLUMN googleEventId TEXT", 0)
+        } catch (_: Exception) { }
         try { driver.execute(null, "ALTER TABLE ddays ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)
         } catch (_: Exception) { }
         try { driver.execute(null, "ALTER TABLE memos ADD COLUMN isLocked INTEGER NOT NULL DEFAULT 0", 0)
@@ -160,6 +181,14 @@ private fun runApp(appDir: File) = application {
             }
         } catch (_: Exception) { }
 
+        // repeatNextWeek 컬럼 추가 (주간운동 차주반복) — .sq 선언 순서상 맨 끝이므로 ALTER와 일치
+        // (위 물리 순서 정규화 이후에 실행해야 재구성 테이블에도 안전)
+        try { driver.execute(null, "ALTER TABLE checklists ADD COLUMN repeatNextWeek INTEGER NOT NULL DEFAULT 0", 0)
+        } catch (_: Exception) { }
+        // dueTime 컬럼 추가 (체크리스트 마감 시간) — .sq 선언 순서상 repeatNextWeek 다음, 맨 끝
+        try { driver.execute(null, "ALTER TABLE checklists ADD COLUMN dueTime TEXT", 0)
+        } catch (_: Exception) { }
+
         // memo 컬럼 추가 (하위항목 짧은 메모)
         try { driver.execute(null, "ALTER TABLE checklist_items ADD COLUMN memo TEXT", 0)
         } catch (_: Exception) { }
@@ -188,6 +217,11 @@ private fun runApp(appDir: File) = application {
                 )
             """.trimIndent(), 0)
         } catch (_: Exception) { /* 이미 존재하면 무시 */ }
+        // ddays 일정 컬럼 추가 — .sq 선언 순서(맨 끝)와 일치
+        for (col in listOf("isEvent INTEGER NOT NULL DEFAULT 0", "startDate TEXT", "startTime TEXT",
+                           "endTime TEXT", "googleEventId TEXT", "timeZone TEXT")) {
+            try { driver.execute(null, "ALTER TABLE ddays ADD COLUMN $col", 0) } catch (_: Exception) { }
+        }
         // memos 테이블 생성
         try { driver.execute(null, """
             CREATE TABLE IF NOT EXISTS memos (
@@ -209,12 +243,27 @@ private fun runApp(appDir: File) = application {
     val memoRepo       = DesktopMemoRepository(db)
     val categoryRepo   = DesktopCategoryRepository(db)
     val vm             = HomeViewModel(taskRepo, checklistRepo, ddayRepo, categoryRepo, repeatSettings, memoRepo = memoRepo)
+    // 휴지통: 삭제한 항목을 30일 보관 (이 기기에만 저장)
+    val trashStore     = com.done.app.data.TrashStore(File(appDir, "trash.json"), taskRepo, checklistRepo, ddayRepo, memoRepo)
+    vm.trashSink       = trashStore
+    // 일정 → 구글 캘린더 반영 (연결돼 있을 때만). 성공하면 구글 일정 ID 를 일정에 기록
+    vm.eventCalendarPush = { d, onDone, onFail ->
+        val gcal = com.done.app.data.GoogleCalendar.service
+        if (gcal.isConnected) {
+            com.done.app.data.GoogleCalendar.appScope.launch {
+                gcal.upsertEvent(d).onSuccess { gid ->
+                    if (gid != d.googleEventId) { vm.linkDDayGoogleEvent(d.id, gid).join(); onDone() }
+                }.onFailure { onFail(it.message ?: "알 수 없는 오류") }
+            }
+        }
+    }
 
     val tokenFile      = File(appDir, "dropbox_token.txt")
     val attachDir      = File(appDir, "attachments").also { it.mkdirs() }
     val dropbox        = DesktopDropboxService(tokenFile)
     val attachmentRepo = DesktopAttachmentRepository(db, attachDir)
     val syncManager    = DesktopSyncManager(dropbox, taskRepo, checklistRepo, categoryRepo, ddayRepo, memoRepo, attachmentRepo, repeatSettings)
+    syncManager.trashStore = trashStore
 
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -234,6 +283,18 @@ private fun runApp(appDir: File) = application {
         }
     }
 
+    // 캘린더에 아직 못 올린 일정이 있으면 시작 후 재시도 (연결돼 있을 때만)
+    // (재연결 직후에도 반영되도록 5분마다 반복)
+    appScope.launch {
+        delay(5000L)
+        while (isActive) {
+            if (com.done.app.data.GoogleCalendar.service.isConnected)
+                ddayRepo.getAll().filter { it.isEvent && it.googleEventId == null }
+                    .forEach { d -> vm.pushEventToCalendar(d) { } }
+            delay(5 * 60 * 1000L)
+        }
+    }
+
     appScope.launch {
         while (isActive) {
             delay(5 * 60 * 1000L)
@@ -241,8 +302,12 @@ private fun runApp(appDir: File) = application {
         }
     }
 
-    Window(
-        onCloseRequest = {
+    var errorDialogOpen = false
+    val notifier = DesktopNotifier(taskRepo, checklistRepo)
+
+    application {
+    // 정상 종료 처리 (동기화 업로드 후 종료) — 창 닫기와 오류 안내창의 [종료]에서 공용
+    fun closeApp() {
             if (dropbox.isInitialized()) {
                 val success = runBlocking(Dispatchers.IO) {
                     withTimeoutOrNull(5000L) {
@@ -257,10 +322,100 @@ private fun runApp(appDir: File) = application {
             }
             appScope.cancel()
             exitApplication()
-        },
-        title = "To Do Manager",
-        state = rememberWindowState(width = 900.dp, height = 680.dp)
+    }
+
+    // 백그라운드 스레드에서 처리되지 않은 오류는 기록만 하고 앱은 계속 실행
+    Thread.setDefaultUncaughtExceptionHandler { t, e -> logError(appDir, "thread:${t.name}", e) }
+
+    // 화면(클릭·포커스·그리기) 처리 중 오류: 기본 동작은 앱 종료 → 기록 후 재시작 권장 안내로 대체
+    val windowExceptionHandlerFactory = androidx.compose.runtime.remember { androidx.compose.ui.window.WindowExceptionHandlerFactory { _ ->
+        androidx.compose.ui.window.WindowExceptionHandler { e ->
+            logError(appDir, "ui", e)
+            if (!errorDialogOpen) {
+                errorDialogOpen = true
+                javax.swing.SwingUtilities.invokeLater {
+                    val choice = javax.swing.JOptionPane.showOptionDialog(
+                        null,
+                        "화면 처리 중 오류가 발생했습니다.\n" +
+                            "저장된 데이터는 안전하지만, 입력 중이던 내용은 반영되지 않았을 수 있습니다.\n" +
+                            "화면이 정상 동작하지 않을 수 있으니 앱을 재시작하는 것을 권장합니다.\n\n" +
+                            "오류 기록: ${File(appDir, "error.log").absolutePath}",
+                        "ToDoMgr 오류",
+                        javax.swing.JOptionPane.YES_NO_OPTION,
+                        javax.swing.JOptionPane.WARNING_MESSAGE,
+                        null,
+                        arrayOf("종료 (동기화 후)", "계속 사용"),
+                        "종료 (동기화 후)"
+                    )
+                    errorDialogOpen = false
+                    if (choice == 0) closeApp()
+                }
+            }
+        }
+    } }
+
+    // ── 트레이 (macOS 메뉴 막대 / Windows 작업표시줄 알림 영역)
+    //   창을 닫으면 앱은 트레이에 남아 알림을 계속 보내고, 트레이 메뉴의 [종료]로 완전히 끝낸다.
+    //   트레이를 지원하지 않는 환경에서는 예전처럼 창을 닫으면 종료.
+    val traySupported = androidx.compose.ui.window.isTraySupported
+    var windowVisible by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(true) }
+    val trayState = androidx.compose.ui.window.rememberTrayState()
+    // ── 마감·지연 알림은 트레이로만 (배지·깜빡임·메뉴). 상태 변화는 TrayHost 안에서만 다시 그려짐
+    val isWinOs = androidx.compose.runtime.remember { System.getProperty("os.name").contains("Windows", ignoreCase = true) }
+    val winState = rememberWindowState(width = 900.dp, height = 680.dp)
+    // 창 열기: 트레이로 숨겼든 작업표시줄로 최소화했든 앞으로 꺼냄
+    val openWindow: () -> Unit = { windowVisible = true; winState.isMinimized = false }
+    val completeItem: (TrayItem) -> Unit = { it ->
+        appScope.launch {
+            if (it.key.startsWith("t:")) taskRepo.getAll().firstOrNull { t -> t.id == it.id }?.let { t -> if (!t.isDone) vm.toggleTask(t).join() }
+            else checklistRepo.getAll().firstOrNull { c -> c.id == it.id }?.let { c -> if (!c.isDone) vm.toggleChecklist(c).join() }
+            syncManager.notifyChanged()
+            notifier.recheckSoon()
+        }
+    }
+    if (traySupported) TrayHost(trayState, notifier,
+        onOpen = openWindow, onQuit = { closeApp() },
+        onComplete = completeItem)
+    // 알림 창 (화면 구석 카드) — 트레이가 숨겨져 있어도 보이도록
+    com.done.app.ui.AlertPopupHost(notifier, onOpen = openWindow, onComplete = completeItem)
+    // 알림 계산 (앱 실행 중에만 동작)
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        notifier.start(appScope)
+        // macOS: 창을 트레이로 숨긴 뒤 Dock 아이콘을 누르면 다시 열기
+        runCatching {
+            java.awt.Desktop.getDesktop().addAppEventListener(
+                java.awt.desktop.AppReopenedListener { openWindow() })
+        }
+    }
+
+    androidx.compose.runtime.CompositionLocalProvider(
+        androidx.compose.ui.window.LocalWindowExceptionHandlerFactory provides windowExceptionHandlerFactory
     ) {
+    Window(
+        onCloseRequest = {
+            when {
+                // Windows 에서 "작업표시줄로 최소화"를 고른 경우: 작업표시줄 아이콘에 배지·깜빡임이 보이도록
+                isWinOs && !DesktopNotifySettings.closeToTray -> winState.isMinimized = true
+                traySupported -> windowVisible = false
+                else -> closeApp()
+            }
+        },
+        visible = windowVisible,
+        title = "To Do Manager",
+        state = winState
+    ) {
+        // Windows 작업표시줄 아이콘: 알림 개수 배지 + 새 알림 때 깜빡임
+        if (isWinOs) TaskbarAttention(window, notifier)
+        // 다른 앱에 있다가 이 창으로 돌아오면(트레이에서 열기 포함) 한 번 내려받기 (1분 쿨다운)
+        androidx.compose.runtime.DisposableEffect(window) {
+            val l = object : java.awt.event.WindowAdapter() {
+                override fun windowGainedFocus(e: java.awt.event.WindowEvent?) {
+                    appScope.launch { runCatching { syncManager.syncFromDropboxIfNeeded() } }
+                }
+            }
+            window.addWindowFocusListener(l)
+            onDispose { window.removeWindowFocusListener(l) }
+        }
         val isMac = System.getProperty("os.name").contains("Mac", ignoreCase = true)
         val minW: Int
         val minH: Int
@@ -276,6 +431,147 @@ private fun runApp(appDir: File) = application {
         }
         window.minimumSize = Dimension(minW, minH)
         App(vm, categoryRepo, syncManager, repeatSettings, attachmentRepo,
-            taskRepo = taskRepo, checklistRepo = checklistRepo, ddayRepo = ddayRepo, memoRepo = memoRepo)
+            taskRepo = taskRepo, checklistRepo = checklistRepo, ddayRepo = ddayRepo, memoRepo = memoRepo,
+            trashStore = trashStore)
     }
+    }   // CompositionLocalProvider
+    }   // application
+}
+
+/** 트레이 아이콘·배지·깜빡임·메뉴 (상태가 바뀌어도 이 부분만 다시 그려짐) */
+@androidx.compose.runtime.Composable
+private fun androidx.compose.ui.window.ApplicationScope.TrayHost(
+    trayState: androidx.compose.ui.window.TrayState,
+    notifier: DesktopNotifier,
+    onOpen: () -> Unit,
+    onQuit: () -> Unit,
+    onComplete: (TrayItem) -> Unit
+) {
+    val trayStatus by notifier.status.collectAsState()
+    val baseIcon = androidx.compose.runtime.remember { TrayIcons.base() }
+    val isWin = androidx.compose.runtime.remember { System.getProperty("os.name").contains("Windows", ignoreCase = true) }
+    // Windows: AWT 네이티브 메뉴는 한글이 네모로 나와서 Swing 메뉴(WinTrayMenu)로 대신 띄움.
+    // 메뉴 내용은 매번 최신 상태로 만들도록 build 를 갱신
+    if (isWin) {
+        val hm = java.time.format.DateTimeFormatter.ofPattern("M/d HH:mm")
+        WinTrayMenu.build = {
+            val e = mutableListOf<WinTrayMenu.Entry>()
+            trayStatus.items.take(10).forEach { it ->
+                val head = (if (it.overdue) "[지연] " else "[마감] ") + it.title.take(24) + "  (${it.due.format(hm)})"
+                e += WinTrayMenu.Entry.Sub(head, listOf(
+                    WinTrayMenu.Entry.Item("완료") { onComplete(it) },
+                    WinTrayMenu.Entry.Item("30분 후 다시") { notifier.snooze(it.key) },
+                    WinTrayMenu.Entry.Item("앱 열기", onOpen)))
+            }
+            if (trayStatus.items.size > 10) e += WinTrayMenu.Entry.Item("…외 ${trayStatus.items.size - 10}건 (앱에서 확인)", onOpen)
+            trayStatus.todayLeft?.let { n -> e += WinTrayMenu.Entry.Item("오늘 남은 일 ${n}건", onOpen) }
+            if (trayStatus.items.isNotEmpty() || trayStatus.todayLeft != null) e += WinTrayMenu.Entry.Separator
+            e += WinTrayMenu.Entry.Item("열기", onOpen)
+            e += WinTrayMenu.Entry.Separator
+            e += WinTrayMenu.Entry.Item("종료", onQuit)
+            e
+        }
+    }
+    // 트레이 아이콘이 만들어진 뒤 붙임 (다시 그려질 때 네이티브 메뉴가 다시 붙으면 다시 떼어 냄)
+    androidx.compose.runtime.SideEffect {
+        if (isWin) runCatching {
+            java.awt.SystemTray.getSystemTray().trayIcons.forEach { ti -> WinTrayMenu.attach(ti) }
+        }
+    }
+    androidx.compose.runtime.LaunchedEffect(isWin) {
+        if (!isWin) return@LaunchedEffect
+        kotlinx.coroutines.delay(500)
+        runCatching { java.awt.SystemTray.getSystemTray().trayIcons.forEach { ti -> WinTrayMenu.attach(ti) } }
+    }
+    var blinkOn by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    androidx.compose.runtime.LaunchedEffect(trayStatus.blinkSeq) {
+        if (trayStatus.blinkSeq == 0) return@LaunchedEffect
+        repeat(8) { blinkOn = !blinkOn; kotlinx.coroutines.delay(500) }   // 약 4초 깜빡임
+        blinkOn = false
+    }
+    val badgeCount = trayStatus.badge
+    val hasOverdue = trayStatus.items.any { it.overdue }
+    val trayPainter = androidx.compose.runtime.remember(badgeCount, hasOverdue, blinkOn) {
+        androidx.compose.ui.graphics.painter.BitmapPainter(
+            TrayIcons.withBadge(baseIcon, if (blinkOn) 0 else badgeCount, hasOverdue, highlight = blinkOn))
+    }
+    // macOS Dock 아이콘에도 숫자 배지
+    androidx.compose.runtime.LaunchedEffect(badgeCount) {
+        runCatching {
+            val tb = java.awt.Taskbar.getTaskbar()
+            if (tb.isSupported(java.awt.Taskbar.Feature.ICON_BADGE_NUMBER))
+                tb.setIconBadge(if (badgeCount > 0) badgeCount.toString() else null)
+        }
+    }
+    val tip = buildString {
+        append("To Do Manager")
+        val od = trayStatus.items.count { it.overdue }; val soon = trayStatus.items.size - od
+        if (od > 0) append(" · 지연 ${od}건")
+        if (soon > 0) append(" · 마감 임박 ${soon}건")
+        trayStatus.todayLeft?.let { append(" · 오늘 남은 일 ${it}건") }
+    }
+    Tray(
+        icon = trayPainter,
+        state = trayState,
+        tooltip = tip,
+        onAction = onOpen,
+        menu = {
+            if (isWin) return@Tray   // Windows 는 WinTrayMenu(Swing) 사용
+            val hm = java.time.format.DateTimeFormatter.ofPattern("M/d HH:mm")
+            trayStatus.items.take(10).forEach { it ->
+                // Windows 네이티브 메뉴는 컬러 이모지를 못 그려서 글자로 표시
+                val head = (if (it.overdue) "⚠️ 지연 · " else "⏰ ") + it.title.take(24) + "  (${it.due.format(hm)})"
+                Menu(head) {
+                    Item("완료", onClick = { onComplete(it) })
+                    Item("30분 후 다시", onClick = { notifier.snooze(it.key) })
+                    Item("앱 열기", onClick = onOpen)
+                }
+            }
+            if (trayStatus.items.size > 10) Item("…외 ${trayStatus.items.size - 10}건 (앱에서 확인)", onClick = onOpen)
+            trayStatus.todayLeft?.let { n -> Item("오늘 남은 일 ${n}건", onClick = onOpen) }
+            if (trayStatus.items.isNotEmpty() || trayStatus.todayLeft != null) Separator()
+            Item("열기", onClick = onOpen)
+            Separator()
+            Item("종료", onClick = onQuit)
+        }
+    )
+}
+
+/** Windows 작업표시줄 아이콘에 빨간 숫자 배지(지연이 있으면 빨강, 아니면 주황) + 새 알림 때 깜빡임 */
+@androidx.compose.runtime.Composable
+private fun TaskbarAttention(window: java.awt.Window, notifier: DesktopNotifier) {
+    val st by notifier.status.collectAsState()
+    val n = st.badge
+    val red = st.items.any { it.overdue }
+    androidx.compose.runtime.LaunchedEffect(n, red) {
+        runCatching {
+            val tb = java.awt.Taskbar.getTaskbar()
+            if (tb.isSupported(java.awt.Taskbar.Feature.ICON_BADGE_IMAGE_WINDOW))
+                tb.setWindowIconBadge(window, if (n > 0) badgeImage(n, red) else null)
+        }
+    }
+    androidx.compose.runtime.LaunchedEffect(st.blinkSeq) {
+        if (st.blinkSeq == 0) return@LaunchedEffect
+        runCatching {
+            val tb = java.awt.Taskbar.getTaskbar()
+            if (tb.isSupported(java.awt.Taskbar.Feature.USER_ATTENTION_WINDOW)) tb.requestWindowUserAttention(window)
+        }
+    }
+}
+
+private fun badgeImage(n: Int, red: Boolean): java.awt.image.BufferedImage {
+    val sz = 32
+    val img = java.awt.image.BufferedImage(sz, sz, java.awt.image.BufferedImage.TYPE_INT_ARGB)
+    val g = img.createGraphics()
+    g.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING, java.awt.RenderingHints.VALUE_ANTIALIAS_ON)
+    g.setRenderingHint(java.awt.RenderingHints.KEY_TEXT_ANTIALIASING, java.awt.RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+    g.color = if (red) java.awt.Color(0xE7, 0x4C, 0x3C) else java.awt.Color(0xF3, 0x9C, 0x12)
+    g.fillOval(0, 0, sz, sz)
+    g.color = java.awt.Color.WHITE
+    val t = if (n > 9) "9+" else n.toString()
+    g.font = java.awt.Font(java.awt.Font.SANS_SERIF, java.awt.Font.BOLD, if (t.length > 1) 17 else 21)
+    val fm = g.fontMetrics
+    g.drawString(t, (sz - fm.stringWidth(t)) / 2, (sz - fm.height) / 2 + fm.ascent)
+    g.dispose()
+    return img
 }

@@ -31,7 +31,7 @@ import com.done.app.viewmodel.HomeViewModel
 import com.done.app.viewmodel.SortOrder
 import kotlinx.coroutines.launch
 
-enum class NavScreen { HOME, CALENDAR, SETTINGS }
+enum class NavScreen { HOME, CALENDAR, STATS, TRASH, SETTINGS }
 
 @Composable
 fun App(vm: HomeViewModel, categoryRepo: CategoryRepository,
@@ -41,9 +41,11 @@ fun App(vm: HomeViewModel, categoryRepo: CategoryRepository,
         taskRepo: com.done.app.data.DesktopTaskRepository? = null,
         checklistRepo: com.done.app.data.DesktopChecklistRepository? = null,
         ddayRepo: com.done.app.data.DesktopDDayRepository? = null,
-        memoRepo: com.done.app.data.DesktopMemoRepository? = null) {
+        memoRepo: com.done.app.data.DesktopMemoRepository? = null,
+        trashStore: com.done.app.data.TrashStore? = null) {
     val categories by vm.categories.collectAsState()
     var navScreen  by remember { mutableStateOf(NavScreen.HOME) }
+    val appScope   = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
         val range = repeatSettings?.getViewRange() ?: "month"
@@ -53,6 +55,7 @@ fun App(vm: HomeViewModel, categoryRepo: CategoryRepository,
     }
 
     MaterialTheme(colorScheme = AppColorScheme) {
+        GoogleReconnectPrompt()   // 구글 캘린더 연결이 만료됐으면 다시 연결 창 표시
         val density = androidx.compose.ui.platform.LocalDensity.current
         var navWidth by remember { mutableStateOf(200.dp) }
         val minNavWidth = 160.dp
@@ -91,8 +94,26 @@ fun App(vm: HomeViewModel, categoryRepo: CategoryRepository,
                     NavScreen.HOME     -> HomeScreen(vm = vm, categoryRepo = categoryRepo,
                         onNavigate = { navScreen = it },
                         syncManager = syncManager, attachmentRepo = attachmentRepo,
-                        desktopRepeatSettings = repeatSettings as? com.done.app.data.DesktopRepeatSettings)
+                        desktopRepeatSettings = repeatSettings as? com.done.app.data.DesktopRepeatSettings,
+                        ddayRepo = ddayRepo)
                     NavScreen.CALENDAR -> CalendarScreen(vm = vm, onDateSelected = { navScreen = NavScreen.HOME })
+                    NavScreen.STATS    -> StatsScreen(taskRepo = taskRepo, checklistRepo = checklistRepo,
+                        ddayRepo = ddayRepo, repeatSettings = repeatSettings,
+                        categoryOrder = categories,
+                        onOpenList = { f ->
+                            // 통계 목록의 항목들만 홈 화면에 표시 (해제하면 통계로 복귀)
+                            vm.setStatsFilter(f)
+                            navScreen = NavScreen.HOME
+                        })
+                    NavScreen.TRASH    -> TrashScreen(store = trashStore,
+                        onChanged = { report ->
+                            appScope.launch {
+                                syncManager.notifyChanged()
+                                // 복구한 일정은 캘린더에 즉시 반영 (실패하면 메시지 표시, 5분 주기 재시도가 이어받음)
+                                ddayRepo?.getAll()?.filter { it.isEvent && it.googleEventId == null }
+                                    ?.forEach { d -> vm.pushEventToCalendar(d, onFail = report) }
+                            }
+                        })
                     NavScreen.SETTINGS -> SettingsScreen(vm = vm, categoryRepo = categoryRepo,
                         syncManager = syncManager, repeatSettings = repeatSettings,
                         taskRepo = taskRepo, checklistRepo = checklistRepo, ddayRepo = ddayRepo,
@@ -114,6 +135,7 @@ fun SideNav(vm: HomeViewModel, categories: List<String>,
             currentScreen: NavScreen, onNavigate: (NavScreen) -> Unit,
             syncManager: DesktopSyncManager? = null,
             navWidth: androidx.compose.ui.unit.Dp = 200.dp) {
+    val statsFilter  by vm.statsFilter.collectAsState()
     val currentTab   by vm.currentTab.collectAsState()
     val selectedCat  by vm.selectedCategory.collectAsState()
     val filterDate   by vm.filterDate.collectAsState()
@@ -125,36 +147,43 @@ fun SideNav(vm: HomeViewModel, categories: List<String>,
         modifier = Modifier
             .width(navWidth).fillMaxHeight()
             .background(AppColors.sidebarBg)
-            .padding(top = 20.dp, bottom = 12.dp, start = 8.dp, end = 8.dp)
+            .padding(top = 16.dp, bottom = 12.dp, start = 8.dp, end = 8.dp)
     ) {
+        val goToday = { scope.launch { syncManager?.syncFromDropboxIfNeeded() }; onNavigate(NavScreen.HOME); vm.activateTodayMenu(); vm.setSortOrder(SortOrder.BY_TYPE_ASC) }
         Text("To Do",
             style = AppType.title.copy(fontSize = 18.sp, fontWeight = FontWeight.Bold),
             color = AppColors.textPrimary,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp))
+            modifier = Modifier.clip(RoundedCornerShape(6.dp))
+                .clickable { goToday() }
+                .padding(horizontal = 10.dp, vertical = 2.dp))
 
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(14.dp))
 
-        NavItem("전체", Icons.Default.List, badge = null,
-            selected = currentScreen == NavScreen.HOME && currentTab == HomeTab.ALL && selectedCat == null && filterDate == null && !isMemoMenu && !isUnassigned
+        NavItem("전체", Icons.Default.List, badge = null, vPad = 5.dp,
+            selected = currentScreen == NavScreen.HOME && statsFilter == null && currentTab == HomeTab.ALL && selectedCat == null && filterDate == null && !isMemoMenu && !isUnassigned
         ) { scope.launch { syncManager?.syncFromDropboxIfNeeded() }; onNavigate(NavScreen.HOME); vm.deactivateTodayMenu(); vm.setTab(HomeTab.ALL); vm.setCategory(null); vm.setSortOrder(if (vm.hideCompleted.value) SortOrder.BY_TYPE_ASC else SortOrder.BY_TYPE) }
 
-        NavItem("오늘", Icons.Default.Today, badge = null,
+        NavItem("오늘", Icons.Default.Today, badge = null, vPad = 5.dp,
             selected = currentScreen == NavScreen.HOME && filterDate == DateUtil.today() && !isMemoMenu
-        ) { scope.launch { syncManager?.syncFromDropboxIfNeeded() }; onNavigate(NavScreen.HOME); vm.activateTodayMenu(); vm.setSortOrder(SortOrder.BY_TYPE_ASC) }
+        ) { goToday() }
 
-        NavItem("미완료", Icons.Default.RadioButtonUnchecked, badge = null,
+        NavItem("미완료", Icons.Default.RadioButtonUnchecked, badge = null, vPad = 5.dp,
             selected = currentScreen == NavScreen.HOME && currentTab == HomeTab.UNDONE && selectedCat == null && filterDate == null && !isMemoMenu && !isUnassigned
         ) { scope.launch { syncManager?.syncFromDropboxIfNeeded() }; onNavigate(NavScreen.HOME); vm.deactivateTodayMenu(); vm.setTab(HomeTab.UNDONE); vm.setCategory(null); vm.setSortOrder(SortOrder.ASC) }
 
-        NavItem("완료", Icons.Default.CheckCircleOutline, badge = null,
+        NavItem("완료", Icons.Default.CheckCircleOutline, badge = null, vPad = 5.dp,
             selected = currentScreen == NavScreen.HOME && currentTab == HomeTab.DONE && selectedCat == null && filterDate == null && !isMemoMenu && !isUnassigned
         ) { scope.launch { syncManager?.syncFromDropboxIfNeeded() }; onNavigate(NavScreen.HOME); vm.deactivateTodayMenu(); vm.setTab(HomeTab.DONE); vm.setCategory(null); vm.setSortOrder(SortOrder.BY_DONE_DATE) }
 
-        NavItem("메모", Icons.Default.Edit, badge = null,
+        NavItem("통계", Icons.Default.BarChart, badge = null, vPad = 5.dp,
+            selected = currentScreen == NavScreen.STATS || (currentScreen == NavScreen.HOME && statsFilter != null)
+        ) { onNavigate(NavScreen.STATS) }
+
+        NavItem("메모", Icons.Default.Edit, badge = null, vPad = 5.dp,
             selected = currentScreen == NavScreen.HOME && isMemoMenu
         ) { scope.launch { syncManager?.syncFromDropboxIfNeeded() }; onNavigate(NavScreen.HOME); vm.activateMemoMenu(); vm.setSortOrder(SortOrder.BY_DONE_DATE) }
 
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(12.dp))
         Text("MY LISTS", style = AppType.label,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
         Spacer(Modifier.height(4.dp))
@@ -217,8 +246,11 @@ fun SideNav(vm: HomeViewModel, categories: List<String>,
             vm.setCategory(null)
             vm.clearFilterDate()
             vm.setTab(HomeTab.ALL)
+            scope.launch { syncManager?.syncFromDropboxIfNeeded() }
             onNavigate(NavScreen.CALENDAR)
         }
+        NavItem("휴지통", Icons.Default.Delete, badge = null,
+            selected = currentScreen == NavScreen.TRASH) { scope.launch { syncManager?.syncFromDropboxIfNeeded() }; onNavigate(NavScreen.TRASH) }
         NavItem("설정", Icons.Default.Settings, badge = null,
             selected = currentScreen == NavScreen.SETTINGS) { onNavigate(NavScreen.SETTINGS) }
     }
@@ -226,7 +258,7 @@ fun SideNav(vm: HomeViewModel, categories: List<String>,
 
 @Composable
 fun NavItem(label: String, icon: ImageVector, badge: String?,
-            selected: Boolean, onClick: () -> Unit) {
+            selected: Boolean, vPad: androidx.compose.ui.unit.Dp = 8.dp, onClick: () -> Unit) {
     val bg  = if (selected) AppColors.selectedBg else Color.Transparent
     val fg  = if (selected) AppColors.primary else AppColors.textSecondary
     val fw  = if (selected) FontWeight.SemiBold else FontWeight.Normal
@@ -235,7 +267,7 @@ fun NavItem(label: String, icon: ImageVector, badge: String?,
         .clip(RoundedCornerShape(8.dp))
         .background(bg)
         .clickable(onClick = onClick)
-        .padding(horizontal = 10.dp, vertical = 8.dp),
+        .padding(horizontal = 10.dp, vertical = vPad),
         verticalAlignment = Alignment.CenterVertically) {
         Icon(icon, label, modifier = Modifier.size(16.dp), tint = fg)
         Spacer(Modifier.width(10.dp))
