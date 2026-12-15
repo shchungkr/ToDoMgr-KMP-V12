@@ -11,6 +11,7 @@ import com.done.app.util.RepeatSettingsStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class DesktopTaskRepository(
@@ -24,7 +25,7 @@ class DesktopTaskRepository(
         repeat: String, repeatDays: String, repeatEndDate: String?,
         isDone: Long, createdAt: Long, repeatGroupId: Long?,
         updatedAt: Long, completedAt: Long?, startDate: String? = null,
-        isLocked: Long = 0L
+        isLocked: Long = 0L, googleEventId: String? = null
     ) = TaskModel(
         id = id, title = title, note = note,
         dueDate = dueDate, dueTime = dueTime, category = category,
@@ -32,21 +33,21 @@ class DesktopTaskRepository(
         repeatDays = repeatDays, repeatEndDate = repeatEndDate,
         isDone = isDone != 0L, createdAt = createdAt, repeatGroupId = repeatGroupId,
         updatedAt = updatedAt, completedAt = completedAt, startDate = startDate,
-        isLocked = isLocked != 0L
+        isLocked = isLocked != 0L, googleEventId = googleEventId
     )
 
     override fun getAllFlow(): Flow<List<TaskModel>> =
         db.taskQueries.selectAll().asFlow().mapToList(Dispatchers.IO).map { rows ->
             rows.map { mapToModel(it.id, it.title, it.note, it.dueDate, it.dueTime,
                 it.category, it.repeat, it.repeatDays, it.repeatEndDate,
-                it.isDone, it.createdAt, it.repeatGroupId, it.updatedAt, it.completedAt, it.startDate, it.isLocked) }
+                it.isDone, it.createdAt, it.repeatGroupId, it.updatedAt, it.completedAt, it.startDate, it.isLocked, it.googleEventId) }
         }
 
     override suspend fun getById(id: Long): TaskModel? = withContext(Dispatchers.IO) {
         db.taskQueries.selectById(id).executeAsOneOrNull()?.let {
             mapToModel(it.id, it.title, it.note, it.dueDate, it.dueTime,
                 it.category, it.repeat, it.repeatDays, it.repeatEndDate,
-                it.isDone, it.createdAt, it.repeatGroupId, it.updatedAt, it.completedAt, it.startDate, it.isLocked)
+                it.isDone, it.createdAt, it.repeatGroupId, it.updatedAt, it.completedAt, it.startDate, it.isLocked, it.googleEventId)
         }
     }
 
@@ -55,7 +56,7 @@ class DesktopTaskRepository(
             db.taskQueries.selectByGroupId(groupId, excludeId).executeAsList()
                 .map { mapToModel(it.id, it.title, it.note, it.dueDate, it.dueTime,
                     it.category, it.repeat, it.repeatDays, it.repeatEndDate,
-                    it.isDone, it.createdAt, it.repeatGroupId, it.updatedAt, it.completedAt, it.startDate, it.isLocked) }
+                    it.isDone, it.createdAt, it.repeatGroupId, it.updatedAt, it.completedAt, it.startDate, it.isLocked, it.googleEventId) }
         }
 
     override suspend fun insert(task: TaskModel) = withContext(Dispatchers.IO) {
@@ -63,7 +64,7 @@ class DesktopTaskRepository(
             task.id, task.title, task.note, task.dueDate, task.dueTime, task.category,
             task.repeat.name, task.repeatDays, task.repeatEndDate,
             if (task.isDone) 1L else 0L, task.createdAt, task.repeatGroupId,
-            task.updatedAt, task.completedAt, task.startDate, if (task.isLocked) 1L else 0L
+            task.updatedAt, task.completedAt, task.startDate, if (task.isLocked) 1L else 0L, task.googleEventId
         )
     }
 
@@ -74,7 +75,7 @@ class DesktopTaskRepository(
             task.title, task.note, task.dueDate, task.dueTime, task.category,
             task.repeat.name, task.repeatDays, task.repeatEndDate,
             if (task.isDone) 1L else 0L, task.repeatGroupId, now, task.completedAt, task.startDate,
-            if (task.isLocked) 1L else 0L, task.id
+            if (task.isLocked) 1L else 0L, task.googleEventId, task.id
         )
     }
 
@@ -84,11 +85,19 @@ class DesktopTaskRepository(
             task.title, task.note, task.dueDate, task.dueTime, task.category,
             task.repeat.name, task.repeatDays, task.repeatEndDate,
             if (task.isDone) 1L else 0L, task.repeatGroupId, task.updatedAt, task.completedAt, task.startDate,
-            if (task.isLocked) 1L else 0L, task.id
+            if (task.isLocked) 1L else 0L, task.googleEventId, task.id
         )
     }
 
     override suspend fun delete(task: TaskModel) = withContext(Dispatchers.IO) {
+        // 구글 캘린더에 등록된 일정이면 함께 삭제 (실패해도 할일 삭제는 진행)
+        task.googleEventId?.let { eid ->
+            if (GoogleCalendar.service.isConnected) {
+                kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                    GoogleCalendar.service.deleteEvent(eid)
+                }
+            }
+        }
         db.taskQueries.delete(task.id)
         db.deletedLogQueries.insertLog(task.id, "task", System.currentTimeMillis())
     }
@@ -197,7 +206,7 @@ class DesktopTaskRepository(
         db.taskQueries.selectAll().executeAsList().map {
             mapToModel(it.id, it.title, it.note, it.dueDate, it.dueTime,
                 it.category, it.repeat, it.repeatDays, it.repeatEndDate,
-                it.isDone, it.createdAt, it.repeatGroupId, it.updatedAt, it.completedAt, it.startDate, it.isLocked)
+                it.isDone, it.createdAt, it.repeatGroupId, it.updatedAt, it.completedAt, it.startDate, it.isLocked, it.googleEventId)
         }
     }
 
@@ -206,7 +215,7 @@ class DesktopTaskRepository(
             task.id, task.title, task.note, task.dueDate, task.dueTime, task.category,
             task.repeat.name, task.repeatDays, task.repeatEndDate,
             if (task.isDone) 1L else 0L, task.createdAt, task.repeatGroupId,
-            task.updatedAt, task.completedAt, task.startDate, if (task.isLocked) 1L else 0L
+            task.updatedAt, task.completedAt, task.startDate, if (task.isLocked) 1L else 0L, task.googleEventId
         )
     }
 }
