@@ -62,7 +62,19 @@ class HomeViewModel(
         ?.stateIn(scope, SharingStarted.Eagerly, emptyList())
         ?: MutableStateFlow(emptyList())
 
+    // 통계 목록에서 넘어온 항목 필터 (해제하면 통계 화면으로 복귀)
+    private val _statsFilter = MutableStateFlow<com.done.app.util.StatsListFilter?>(null)
+    val statsFilter: StateFlow<com.done.app.util.StatsListFilter?> = _statsFilter
+    fun setStatsFilter(f: com.done.app.util.StatsListFilter) {
+        _isMemoMenu.value = false; _isTodayMenu.value = false; _isCategoryUnassigned.value = false
+        _category.value = null; _filterDate.value = null; _tab.value = HomeTab.ALL
+        _selected.value = emptySet()
+        _statsFilter.value = f
+    }
+    fun clearStatsFilter() { _statsFilter.value = null }
+
     fun activateMemoMenu() {
+        _statsFilter.value = null
         _isMemoMenu.value = true; _isTodayMenu.value = false
         _isCategoryUnassigned.value = false; _category.value = null; _filterDate.value = null
         _tab.value = HomeTab.ALL
@@ -71,6 +83,7 @@ class HomeViewModel(
     fun deactivateMemoMenu() { _isMemoMenu.value = false }
 
     fun activateCategoryUnassigned() {
+        _statsFilter.value = null
         _isCategoryUnassigned.value = true; _isTodayMenu.value = false
         _isMemoMenu.value = false; _category.value = null; _filterDate.value = null
         _tab.value = HomeTab.ALL
@@ -79,10 +92,11 @@ class HomeViewModel(
     fun deactivateCategoryUnassigned() { _isCategoryUnassigned.value = false }
 
     fun setCategory(c: String?)     {
+        if (c != null) _statsFilter.value = null
         _category.value = c
         if (c != null) resetHideCompleted()  // 카테고리 전환 시 리셋
     }
-    fun setTab(t: HomeTab)          { _tab.value = t; _selected.value = emptySet(); resetHideCompleted() }
+    fun setTab(t: HomeTab)          { _statsFilter.value = null; _tab.value = t; _selected.value = emptySet(); resetHideCompleted() }
 
     fun filteredMemos(searchQ: String = ""): List<MemoModel> {
         val all = memos.value
@@ -110,7 +124,10 @@ class HomeViewModel(
     fun updateMemo(memo: MemoModel, body: String, category: String?) = scope.launch {
         memoRepo?.update(memo.copy(body = body, category = category))
     }
-    fun deleteMemo(id: Long) = scope.launch { memoRepo?.deleteById(id) }
+    fun deleteMemo(id: Long) = scope.launch {
+        memoRepo?.getById(id)?.let { trashSink?.memos(listOf(it)) }
+        memoRepo?.deleteById(id)
+    }
 
     // 첨부파일 저장 완료 후 클립 아이콘 즉시 갱신용 tick
     private val _attachmentTick = MutableStateFlow(0L)
@@ -196,10 +213,11 @@ class HomeViewModel(
 
     // isTodayMenu를 filterDate보다 먼저 설정해서 배너 깜빡임 방지
     fun setTodayMenu(v: Boolean)    { _isTodayMenu.value = v }
-    fun setFilterDate(d: String?)   { _filterDate.value = d }
+    fun setFilterDate(d: String?)   { if (d != null) _statsFilter.value = null; _filterDate.value = d }
     fun clearFilterDate()           { _filterDate.value = null }
 
     fun activateTodayMenu() {
+        _statsFilter.value = null
         _isMemoMenu.value = false; _isCategoryUnassigned.value = false
         _isTodayMenu.value = true
         _filterDate.value = DateUtil.today()
@@ -208,6 +226,7 @@ class HomeViewModel(
         resetHideCompleted()
     }
     fun deactivateTodayMenu() {
+        _statsFilter.value = null
         _isTodayMenu.value = false
         _isMemoMenu.value = false; _isCategoryUnassigned.value = false
         _filterDate.value = null
@@ -264,22 +283,17 @@ class HomeViewModel(
 
     // 기본보기 범위 필터 (전월-익월: 전달 1일 ~ 다음달 말일)
     private fun inViewRange(date: String?): Boolean {
-        if (_viewRange.value == "all") return true
-        if (date.isNullOrBlank()) return true
-        val fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd")
-        val d = runCatching { LocalDate.parse(date, fmt) }.getOrNull() ?: return true
-        val now  = LocalDate.now()
-        val from = now.withDayOfMonth(1).minusMonths(1)              // 전달 1일
-        val to   = now.withDayOfMonth(1).plusMonths(2).minusDays(1)  // 다음달 말일
-        return !d.isBefore(from) && !d.isAfter(to)
+        // all = 전체, this_year = 올해만, 그 외 = 전월1일~익월말 (날짜 없는 항목은 항상 포함)
+        return com.done.app.util.StatsCalc.inRange(date, com.done.app.util.StatsCalc.range(_viewRange.value))
     }
 
     fun filteredDDays(all: List<DDayModel>): List<DDayModel> {
+        _statsFilter.value?.let { f -> return all.filter { it.id in f.ddayIds } }
         // D-Day는 viewRange 예외 (날짜와 무관하게 전체 표시)
         // 탭 필터는 ddays Flow에서 이미 적용됨
         var list = all
         val date = _filterDate.value
-        if (date != null && !_isTodayMenu.value) list = list.filter { it.dday == date }
+        if (date != null && !_isTodayMenu.value) list = list.filter { (if (it.isEvent) it.dispStart else it.dday) == date }
         val cat = _category.value
         if (cat != null) list = list.filter { it.category == cat }
         return list
@@ -290,30 +304,51 @@ class HomeViewModel(
         val today = DateUtil.today()
         val cat = _category.value
         // D-Day날이 오늘이거나 아직 안 지난(미래) 것 전부 오늘 섹션에 표시
-        return all.filter { it.dday >= today && (cat == null || it.category == cat) }
+        return all.filter { !it.isEvent && it.dispEnd >= today && (cat == null || it.category == cat) }
             .sortedBy { it.dday }
     }
 
     fun thisWeekDDays(all: List<DDayModel>): List<DDayModel> {
         val (start, end) = thisWeekRange()
         val cat = _category.value
-        return all.filter { it.dday > start && it.dday <= end && (cat == null || it.category == cat) }
+        return all.filter { !it.isEvent && it.dday > start && it.dday <= end && (cat == null || it.category == cat) }
             .sortedBy { it.dday }
     }
 
     fun nextWeekDDays(all: List<DDayModel>): List<DDayModel> {
         val (start, end) = nextWeekRange()
         val cat = _category.value
-        return all.filter { it.dday > start && it.dday <= end && (cat == null || it.category == cat) }
+        return all.filter { !it.isEvent && it.dday > start && it.dday <= end && (cat == null || it.category == cat) }
             .sortedBy { it.dday }
     }
 
     fun next3WeeksDDays(all: List<DDayModel>): List<DDayModel> {
         val (start, end) = next3WeeksRange()
         val cat = _category.value
-        return all.filter { it.dday > start && it.dday <= end && (cat == null || it.category == cat) }
+        return all.filter { !it.isEvent && it.dday > start && it.dday <= end && (cat == null || it.category == cat) }
             .sortedBy { it.dday }
     }
+
+    // ── 일정(이벤트): 유효일 = max(시작일, 오늘). 진행 중인 일정은 오늘 섹션, 이후는 시작일 기준 금주/차주/이후 3주간
+    private fun eventEff(e: DDayModel, today: String) = if (e.dispStart > today) e.dispStart else today
+    private fun eventsIn(all: List<DDayModel>, pred: (String) -> Boolean): List<DDayModel> {
+        val today = DateUtil.today(); val cat = _category.value
+        // 기기 시간대와 시차가 있는 (현지) 일정은 "현지 일정" 섹션에서 따로 보여 줌
+        return all.filter { it.isEvent && !it.isAwayZone && it.dispEnd >= today && (cat == null || it.category == cat) && pred(eventEff(it, today)) }
+            .sortedWith(compareBy<DDayModel> { eventEff(it, today) }.thenBy { it.dispStartTime ?: "99:99" }.thenBy { it.id })
+    }
+    /** 오늘 메뉴 "현지 일정" 섹션: 기기 시간대와 시차가 있는 (현지) 일정, 오늘부터 30일, 현지 날짜·시각 순 */
+    fun localEvents(all: List<DDayModel>): List<DDayModel> {
+        val today = DateUtil.today(); val cat = _category.value
+        val until = runCatching { java.time.LocalDate.parse(today).plusDays(30).toString() }.getOrDefault("9999-99-99")
+        return all.filter { it.isEvent && it.isAwayZone && it.dispEnd >= today && it.dispStart <= until && (cat == null || it.category == cat) }
+            .sortedWith(compareBy<DDayModel> { it.dispStart }.thenBy { it.dispStartTime ?: "99:99" }.thenBy { it.id })
+    }
+    fun localSectionTitle(): String = "현지 일정 (30일)"
+    fun todayEvents(all: List<DDayModel>): List<DDayModel> { val t = DateUtil.today(); return eventsIn(all) { it == t } }
+    fun thisWeekEvents(all: List<DDayModel>): List<DDayModel> { val (a, b) = thisWeekRange(); return eventsIn(all) { it > a && it <= b } }
+    fun nextWeekEvents(all: List<DDayModel>): List<DDayModel> { val (a, b) = nextWeekRange(); return eventsIn(all) { it > a && it <= b } }
+    fun next3WeeksEvents(all: List<DDayModel>): List<DDayModel> { val (a, b) = next3WeeksRange(); return eventsIn(all) { it > a && it <= b } }
 
     fun toggleSelectDDay(id: Long) {
         _selected.value = _selected.value.toMutableSet().apply {
@@ -324,6 +359,7 @@ class HomeViewModel(
     fun ddayKey(id: Long) = "dday:$id"
 
     fun filteredTasks(all: List<TaskModel>): List<TaskModel> {
+        _statsFilter.value?.let { f -> return all.filter { it.id in f.taskIds } }
         val date = _filterDate.value
         var list = if (date != null && !_isTodayMenu.value) all
                    else all.filter { inViewRange(it.dueDate) }
@@ -334,6 +370,7 @@ class HomeViewModel(
         return list.filter { it.category == cat }
     }
     fun filteredChecklists(all: List<ChecklistModel>): List<ChecklistModel> {
+        _statsFilter.value?.let { f -> return all.filter { it.id in f.checklistIds } }
         val date = _filterDate.value
         var list = if (date != null && !_isTodayMenu.value) all
                    else all.filter { inViewRange(it.dueDate) }
@@ -503,14 +540,14 @@ class HomeViewModel(
     // 섹션 헤더 제목
     fun todaySectionTitle(): String {
         val d = LocalDate.now()
-        val dow = d.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.KOREAN)
+        val dow = DateUtil.koDow(d)
         return "오늘  ${d.format(DateTimeFormatter.ofPattern("yy/MM/dd"))}($dow)"
     }
     fun thisWeekSectionTitle(): String {
         val today = LocalDate.now()
         val sunday = if (today.dayOfWeek == DayOfWeek.SUNDAY) today
                      else today.with(TemporalAdjusters.next(DayOfWeek.SUNDAY))
-        val dow = sunday.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.KOREAN)
+        val dow = DateUtil.koDow(sunday)
         return "금주  ~${sunday.format(DateTimeFormatter.ofPattern("yy/MM/dd"))}($dow)"
     }
 
@@ -519,7 +556,7 @@ class HomeViewModel(
         val thisSunday = if (today.dayOfWeek == DayOfWeek.SUNDAY) today
                          else today.with(TemporalAdjusters.next(DayOfWeek.SUNDAY))
         val nextSunday = thisSunday.plusWeeks(1)
-        val dow = nextSunday.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.KOREAN)
+        val dow = DateUtil.koDow(nextSunday)
         return "차주  ~${nextSunday.format(DateTimeFormatter.ofPattern("yy/MM/dd"))}($dow)"
     }
     fun next3WeeksSectionTitle(): String {
@@ -527,7 +564,7 @@ class HomeViewModel(
         val thisSunday = if (today.dayOfWeek == DayOfWeek.SUNDAY) today
                          else today.with(TemporalAdjusters.next(DayOfWeek.SUNDAY))
         val endSunday = thisSunday.plusWeeks(4)
-        val dow = endSunday.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.KOREAN)
+        val dow = DateUtil.koDow(endSunday)
         return "이후 3주간  ~${endSunday.format(DateTimeFormatter.ofPattern("yy/MM/dd"))}($dow)"
     }
 
@@ -535,7 +572,7 @@ class HomeViewModel(
     fun todayMenuCount(allTasks: List<TaskModel>, allCls: List<ChecklistModel>, allDDays: List<com.done.app.model.DDayModel> = emptyList()): Pair<Int,Int> {
         val t  = todayTasks(allTasks) + thisWeekTasks(allTasks) + nextWeekTasks(allTasks) + next3WeeksTasks(allTasks)
         val c  = todayChecklists(allCls) + thisWeekChecklists(allCls) + nextWeekChecklists(allCls) + next3WeeksChecklists(allCls)
-        val dd = todayDDays(allDDays)
+        val dd = todayDDays(allDDays) + todayEvents(allDDays) + thisWeekEvents(allDDays) + nextWeekEvents(allDDays) + next3WeeksEvents(allDDays)
         val total = t.size + c.size + dd.size
         val done  = t.count { it.isDone } + c.count { it.isDone } + dd.count { it.isDone }
         return Pair(done, total)
@@ -548,10 +585,16 @@ class HomeViewModel(
     fun toggleLockMemo(memo: MemoModel) = scope.launch { memoRepo?.update(memo.copy(isLocked = !memo.isLocked)) }
 
     // wholeGroup = true: 반복 그룹 전체 삭제, false: 이 회차만 삭제
+    /** 삭제 직전에 휴지통에 기록하는 곳 (데스크탑 TrashStore) */
+    var trashSink: com.done.app.trash.TrashSink? = null
+
     fun deleteTask(task: TaskModel, wholeGroup: Boolean = false) = scope.launch {
+        trashSink?.tasks(if (wholeGroup) taskGroupMembers(task) else listOf(task))
         if (wholeGroup) taskRepo.deleteGroup(task) else taskRepo.delete(task)
     }
+    private suspend fun withItems(c: ChecklistModel) = c to checklistRepo.getItems(c.id)
     fun deleteChecklist(cl: ChecklistModel, wholeGroup: Boolean = false) = scope.launch {
+        trashSink?.checklists((if (wholeGroup) clGroupMembers(cl) else listOf(cl)).map { withItems(it) })
         if (wholeGroup) checklistRepo.deleteGroup(cl) else checklistRepo.delete(cl)
     }
     // 첨부 정리용: 그룹 전체 회차 조회 (자기 자신 포함)
@@ -562,8 +605,16 @@ class HomeViewModel(
     fun toggleChecklist(cl: ChecklistModel) = scope.launch { checklistRepo.toggleDone(cl) }
     fun toggleChecklistItem(item: ChecklistItemModel) =
         scope.launch { checklistRepo.updateItem(item.copy(isDone = !item.isDone)) }
+    fun renameChecklistItems(items: List<ChecklistItemModel>) = scope.launch {
+        items.forEach { checklistRepo.updateItem(it) }
+    }
     fun updateItemMemo(item: ChecklistItemModel, memo: String?) = scope.launch {
-        checklistRepo.updateItem(item.copy(memo = memo?.take(15)?.ifBlank { null }))
+        checklistRepo.updateItem(item.copy(memo = memo?.take(27)?.ifBlank { null }))
+    }
+    /** 주간운동 운동 기록 저장 + 완료 체크를 한 번에 */
+    fun saveExerciseMemo(item: ChecklistItemModel, memo: String) = scope.launch {
+        // 빈 메모(초기화)면 메모를 지우고 체크도 해제
+        checklistRepo.updateItem(item.copy(memo = memo.take(27).ifBlank { null }, isDone = memo.isNotBlank()))
     }
     fun deleteChecklistItem(item: ChecklistItemModel) =
         scope.launch { checklistRepo.deleteItem(item.id) }
@@ -572,13 +623,13 @@ class HomeViewModel(
         _selected.value.forEach { key ->
             when {
                 key.startsWith("T:") -> key.removePrefix("T:").toLongOrNull()
-                    ?.let { taskRepo.getById(it)?.let { t -> if (!t.isLocked) taskRepo.delete(t) } }
+                    ?.let { taskRepo.getById(it)?.let { t -> if (!t.isLocked) { trashSink?.tasks(listOf(t)); taskRepo.delete(t) } } }
                 key.startsWith("C:") -> key.removePrefix("C:").toLongOrNull()
-                    ?.let { checklistRepo.getById(it)?.let { c -> if (!c.isLocked) checklistRepo.delete(c) } }
+                    ?.let { checklistRepo.getById(it)?.let { c -> if (!c.isLocked) { trashSink?.checklists(listOf(withItems(c))); checklistRepo.delete(c) } } }
                 key.startsWith("dday:") -> key.removePrefix("dday:").toLongOrNull()
-                    ?.let { ddayRepo.getById(it)?.let { d -> if (!d.isLocked) ddayRepo.delete(d) } }
+                    ?.let { ddayRepo.getById(it)?.let { d -> if (!d.isLocked) { trashSink?.ddays(listOf(d)); ddayRepo.delete(d) } } }
                 key.startsWith("M:") -> key.removePrefix("M:").toLongOrNull()
-                    ?.let { id -> memoRepo?.getById(id)?.let { m -> if (!m.isLocked) memoRepo.deleteById(id) } }
+                    ?.let { id -> memoRepo?.getById(id)?.let { m -> if (!m.isLocked) { trashSink?.memos(listOf(m)); memoRepo.deleteById(id) } } }
             }
         }
         _selected.value = emptySet()
@@ -628,9 +679,18 @@ class HomeViewModel(
         _selected.value = emptySet()
     }
 
+    /** 구글 캘린더 일정 ID 를 할일에 기록 (updatedAt 갱신 → 동기화) */
+    fun linkGoogleEvent(taskId: Long, eventId: String?) = scope.launch {
+        taskRepo.getById(taskId)?.let { taskRepo.update(it.copy(googleEventId = eventId)) }
+    }
+
     fun saveTask(task: TaskModel, detachOnly: Boolean = false) = scope.launch {
         val existing = taskRepo.getById(task.id)
         if (existing != null) {
+            // 반복 해제 + 그룹 정리: 함께 삭제되는 나머지 회차를 휴지통에 보관
+            if (existing.repeat != RepeatType.NONE && task.repeat == RepeatType.NONE && !detachOnly) {
+                existing.repeatGroupId?.let { gid -> trashSink?.tasks(taskRepo.getByRepeatGroupId(gid, existing.id)) }
+            }
             taskRepo.saveEdit(existing, task, detachOnly)
         } else {
             val rs = repeatSettings
@@ -707,6 +767,11 @@ class HomeViewModel(
     fun saveEditChecklist(orig: ChecklistModel, updated: ChecklistModel,
                            addedItems: List<String>, deletedItemIds: List<Long>,
                            detachOnly: Boolean = false) = scope.launch {
+        if (orig.repeat != RepeatType.NONE && updated.repeat == RepeatType.NONE && !detachOnly) {
+            orig.repeatGroupId?.let { gid ->
+                trashSink?.checklists(checklistRepo.getByGroupId(gid, orig.id).map { withItems(it) })
+            }
+        }
         checklistRepo.saveEdit(orig, updated, addedItems, deletedItemIds, detachOnly)
     }
 
@@ -723,7 +788,7 @@ class HomeViewModel(
                 matchIds.add(cl.id)
             } else {
                 val items = checklistRepo.getItems(cl.id)
-                if (items.any { it.title.lowercase().contains(ql) }) matchIds.add(cl.id)
+                if (items.any { it.title.lowercase().contains(ql) || it.memo?.lowercase()?.contains(ql) == true }) matchIds.add(cl.id)
             }
         }
         return matchIds
@@ -737,9 +802,26 @@ class HomeViewModel(
     fun addCategory(name: String)    = scope.launch { categoryRepo.insert(name.take(6)) }
     fun deleteCategory(name: String) = scope.launch { categoryRepo.delete(name) }
 
+    /** 해당 카테고리가 지정된 할일/체크리스트/D-Day/메모 개수 (삭제 가능 여부 판단용) */
+    suspend fun categoryUsageCount(name: String): Int =
+        taskRepo.getAllFlow().first().count { it.category == name } +
+        checklistRepo.getAllFlow().first().count { it.category == name } +
+        ddayRepo.getAllFlow().first().count { it.category == name } +
+        (memoRepo?.getAll()?.count { it.category == name } ?: 0)
+
     fun saveDDay(d: DDayModel) = scope.launch {
         if (ddayRepo.getById(d.id) != null) ddayRepo.update(d)
         else ddayRepo.insert(d)
     }
-    fun deleteDDay(d: DDayModel) = scope.launch { ddayRepo.delete(d) }
+    /** 일정을 구글 캘린더에 반영하는 훅 (데스크탑에서 주입). 반영 후 호출할 콜백을 받는다. */
+    var eventCalendarPush: ((DDayModel, () -> Unit, (String) -> Unit) -> Unit)? = null
+    /** onFail: 캘린더 반영 실패 시 오류 메시지 (연결 안 됨이면 호출 안 함) */
+    fun pushEventToCalendar(d: DDayModel, onFail: (String) -> Unit = {}, onDone: () -> Unit = {}) {
+        eventCalendarPush?.invoke(d, onDone, onFail)
+    }
+    fun linkDDayGoogleEvent(id: Long, gid: String?) = scope.launch {
+        ddayRepo.getById(id)?.let { ddayRepo.updateRaw(it.copy(googleEventId = gid)) }
+    }
+
+    fun deleteDDay(d: DDayModel) = scope.launch { trashSink?.ddays(listOf(d)); ddayRepo.delete(d) }
 }
