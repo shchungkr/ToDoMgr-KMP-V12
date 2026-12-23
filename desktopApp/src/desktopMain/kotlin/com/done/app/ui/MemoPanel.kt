@@ -45,6 +45,17 @@ fun MemoPanel(
     var commitDeletes by remember { mutableStateOf<(suspend () -> Unit)?>(null) }
     var discardAdds   by remember { mutableStateOf<(suspend () -> Unit)?>(null) }
 
+    // 저장: 하단 저장 버튼과 상단 저장 아이콘에서 공용
+    fun doSave() {
+        if (body.isNotBlank()) {
+            scope.launch {
+                commitDeletes?.invoke()
+                onSave(body.trim(), selCat)
+                onAttachmentChanged?.invoke()
+            }
+        }
+    }
+
     Box(modifier = Modifier.fillMaxHeight().width(panelWidth).background(AppColors.surface)) {
         Column(
             modifier = Modifier.fillMaxSize().verticalScroll(scrollState)
@@ -82,6 +93,10 @@ fun MemoPanel(
                         if (isExpanded) Icons.Default.KeyboardArrowRight else Icons.Default.KeyboardArrowLeft,
                         "크기 조절", modifier = Modifier.size(16.dp), tint = AppColors.textHint
                     )
+                }
+                // 상단 저장 (편집창이 길어도 스크롤 없이 저장)
+                if (editMode) IconButton(onClick = { doSave() }, enabled = true, modifier = Modifier.size(28.dp)) {
+                    Icon(Icons.Default.Check, "저장", modifier = Modifier.size(18.dp), tint = AppColors.primary)
                 }
                 IconButton(onClick = {
                     scope.launch { discardAdds?.invoke() }
@@ -181,15 +196,7 @@ fun MemoPanel(
                     onDismiss()
                 }) { Text("취소", color = AppColors.textHint) }
                 if (editMode) {
-                    Button(onClick = {
-                        if (body.isNotBlank()) {
-                            scope.launch {
-                                commitDeletes?.invoke()
-                                onSave(body.trim(), selCat)
-                                onAttachmentChanged?.invoke()
-                            }
-                        }
-                    }, shape = RoundedCornerShape(6.dp),
+                    Button(onClick = { doSave() }, shape = RoundedCornerShape(6.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = AppColors.primary)) {
                         Text(if (isNew) "추가" else "저장", color = Color.White)
                     }
@@ -207,7 +214,7 @@ fun MemoPanel(
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             title = { Text("삭제 확인", style = AppType.title) },
-            text  = { Text("이 메모를 삭제할까요?\n삭제된 항목은 복구할 수 없습니다.", style = AppType.body) },
+            text  = { Text("이 메모를 삭제할까요?\n휴지통으로 이동하며 30일 안에 복구할 수 있어요.", style = AppType.body) },
             confirmButton = {
                 Button(onClick = { showDeleteConfirm = false; onDelete() },
                     colors = ButtonDefaults.buttonColors(containerColor = AppColors.danger)) {
