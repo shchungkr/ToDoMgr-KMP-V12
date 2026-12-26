@@ -8,11 +8,14 @@ plugins {
 }
 
 // 버전은 git tag에서 읽거나 기본값 사용
-val appVersion: String = System.getenv("APP_VERSION")
+val versionFromFile: String = rootProject.file("version.properties").takeIf { it.exists() }
+    ?.readLines()?.firstOrNull { it.startsWith("version=") }?.removePrefix("version=")?.trim()
+    ?: "1.0.0"
+val appVersion: String = System.getenv("APP_VERSION")?.takeIf { it.isNotBlank() }
     ?: (System.getenv("GITHUB_REF_NAME")
         ?.removePrefix("v")
         ?.takeIf { it.matches(Regex("""\d+\.\d+\.\d+""")) })
-    ?: "1.0.0"
+    ?: versionFromFile
 
 kotlin {
     jvmToolchain(17)
@@ -71,7 +74,10 @@ compose.desktop {
                 "jdk.crypto.cryptoki",
                 "jdk.security.auth",
                 "java.security.jgss",
-                "jdk.zipfs"
+                "jdk.zipfs",
+                // Windows 트레이 메뉴(AWT 네이티브 메뉴) 한글: MS949 변환기·로케일 데이터가 있어야 네모(□)로 안 깨짐
+                "jdk.charsets",
+                "jdk.localedata"
             )
 
             macOS {
@@ -93,7 +99,8 @@ compose.desktop {
         jvmArgs(
             "-Xmx512m",
             "-Xms128m",
-            "-Dfile.encoding=UTF-8"
+            "-Dfile.encoding=UTF-8",
+            "-Dtodomgr.version=$appVersion"   // 앱 화면(About)에서 같은 버전 표시
         )
     }
 }
