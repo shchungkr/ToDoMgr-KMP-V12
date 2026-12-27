@@ -1,6 +1,7 @@
 package com.done.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.FlowRow
@@ -15,11 +16,16 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.runtime.*
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.window.Dialog
@@ -67,14 +73,14 @@ fun DatePickerField(value: String, onValueChange: (String) -> Unit,
     var showPicker by remember { mutableStateOf(false) }
     val display = value.takeIf { it.isNotBlank() }
         ?.let { runCatching { LocalDate.parse(it, fmt) }.getOrNull() }
-        ?.format(DateTimeFormatter.ofPattern("yyyy년 M월 d일")) ?: ""
+        ?.format(DateTimeFormatter.ofPattern("yyyy년 M월 d일(E)", java.util.Locale.KOREAN)) ?: ""
 
     FormField(if (enabled) label else "$label (반복 시 자동)", modifier = modifier, showLabel = label.isNotBlank()) {
         Row(modifier = Modifier.fillMaxWidth()
             .background(
                 if (enabled) AppColors.surface else AppColors.bg,
                 RoundedCornerShape(6.dp))
-            .then(if (enabled) Modifier.clickable { showPicker = !showPicker; if (!showPicker.not()) onOpen() } else Modifier)
+            .clickable(enabled = enabled) { showPicker = !showPicker; if (!showPicker.not()) onOpen() }
             .height(36.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Spacer(Modifier.width(8.dp))
@@ -142,7 +148,7 @@ fun CalendarPicker(selectedDate: LocalDate?, onSelect: (LocalDate) -> Unit, onDi
                 Row(Modifier.fillMaxWidth()) {
                     week.forEachIndexed { idx, date ->
                         Box(Modifier.weight(1f).height(26.dp).padding(1.dp)
-                            .then(if (date != null) Modifier.clickable { onSelect(date) } else Modifier),
+                            .clickable(enabled = date != null) { if (date != null) onSelect(date) },
                             contentAlignment = Alignment.Center) {
                             if (date != null) {
                                 val isSelected = date == selectedDate
@@ -180,26 +186,29 @@ fun CalendarPicker(selectedDate: LocalDate?, onSelect: (LocalDate) -> Unit, onDi
 @Composable
 fun TimePickerField(value: String, onValueChange: (String) -> Unit,
                     modifier: Modifier = Modifier,
-                    onPickerOpen: () -> Unit = {}) {
+                    onPickerOpen: () -> Unit = {},
+                    /** 시간 선택 창 제목 아래에 보여 줄 안내 (항목 제목 + 날짜) — timeInfo() 로 만듦 */
+                    info: String? = null,
+                    /** 시간 선택 창 제목 (마감시간 선택 / 시작시간 선택 / 종료시간 선택) */
+                    dialogTitle: String = "시간 선택",
+                    /** 일정 시작시간처럼 종료까지 걸리는 시간도 고를 때: 30분·1시간·3시간 칩(기본 1시간) → 고른 분을 넘겨줌 */
+                    onDuration: ((Int) -> Unit)? = null) {
     var showPicker by remember { mutableStateOf(false) }
-    var hour   by remember { mutableStateOf(value.takeIf { it.isNotBlank() }?.split(":")?.get(0)?.toIntOrNull() ?: 9) }
-    var minute by remember { mutableStateOf(value.takeIf { it.isNotBlank() }?.split(":")?.getOrNull(1)?.toIntOrNull() ?: 0) }
+    val hour   = value.takeIf { it.isNotBlank() }?.split(":")?.get(0)?.toIntOrNull() ?: 9
+    val minute = value.takeIf { it.isNotBlank() }?.split(":")?.getOrNull(1)?.toIntOrNull() ?: 0
 
-    FormField("알림시간", modifier = modifier) {
+    FormField("시간", modifier = modifier) {
         Row(modifier = Modifier.fillMaxWidth()
             .background(AppColors.surface, RoundedCornerShape(6.dp))
-            .clickable { if (!showPicker) { showPicker = true; onPickerOpen() } else showPicker = false }.height(36.dp),
+            .clickable { showPicker = true; onPickerOpen() }.height(36.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Spacer(Modifier.width(8.dp))
             Icon(Icons.Default.Schedule, null, modifier = Modifier.size(12.dp), tint = AppColors.textSecondary)
             Spacer(Modifier.width(6.dp))
-            Text(if (value.isNotBlank()) {
-                    val h = hour; val ampm = if (h < 12) "오전" else "오후"
-                    val h12 = if (h == 0) 12 else if (h > 12) h - 12 else h
-                    "$ampm ${h12}:${String.format("%02d", minute)}"
-                } else "시간 선택",
+            Text(if (value.isNotBlank()) timeLabel(hour, minute) else "시간 선택",
                 style = AppType.caption,
                 color = if (value.isBlank()) AppColors.textHint else AppColors.textPrimary,
+                maxLines = 1, softWrap = false,
                 modifier = Modifier.weight(1f))
             if (value.isNotBlank()) {
                 IconButton(onClick = { onValueChange("") }, modifier = Modifier.size(24.dp)) {
@@ -207,55 +216,202 @@ fun TimePickerField(value: String, onValueChange: (String) -> Unit,
                 }
             }
         }
-        if (showPicker) {
-            Card(modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                shape = RoundedCornerShape(8.dp),
-                colors = CardDefaults.cardColors(containerColor = AppColors.surfaceElevated),
-                elevation = CardDefaults.cardElevation(4.dp)) {
-                Column(Modifier.padding(10.dp)) {
-                    Text("시간 선택", style = AppType.caption, fontWeight = FontWeight.Medium)
-                    Spacer(Modifier.height(8.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center, modifier = Modifier.fillMaxWidth()) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text("시", style = AppType.label)
-                            Spacer(Modifier.height(2.dp))
-                            NumberScrollerSmall(value = hour, range = 0..23,
-                                display = { h -> if (h < 12) "오전 ${if (h==0) 12 else h}" else "오후 ${if (h==12) 12 else h-12}" },
-                                onValueChange = { hour = it })
+    }
+    if (showPicker) TimeGridDialog(hour, minute, withDuration = onDuration != null, info = info, title = dialogTitle,
+        onDismiss = { showPicker = false },
+        onPick = { h, m, dur ->
+            showPicker = false
+            onValueChange(String.format("%02d:%02d", h, m))
+            onDuration?.invoke(dur)
+        })
+}
+
+/**
+ * 시간 선택 창 — 안드로이드와 같은 "눌러서 고르는 표"
+ *  최근 [오전 9:00] [오후 2:30] [오후 6:00]   ← 누르면 바로 적용
+ *  입력 [오전][오후]        (일정이면) 종료까지 [30분][1시간][3시간]
+ *  시   1~6 / 7~12
+ *  분   :00~:25 / :30~:55                     ← 분을 누르면 바로 적용
+ * 창으로 띄우므로 입력칸이 좁아도(일정 시작/종료 나란히) 잘리지 않음
+ */
+@Composable
+private fun TimeGridDialog(hour24: Int, minute: Int, withDuration: Boolean, info: String?, title: String,
+                           onDismiss: () -> Unit, onPick: (Int, Int, Int) -> Unit) {
+    var isAm by remember { mutableStateOf(hour24 < 12) }
+    var h12 by remember { mutableStateOf(if (hour24 % 12 == 0) 12 else hour24 % 12) }
+    var min by remember { mutableStateOf(minute) }
+    var dur by remember { mutableStateOf(60) }
+    fun h24() = when { isAm && h12 == 12 -> 0; !isAm && h12 != 12 -> h12 + 12; else -> h12 }
+    fun finish(h: Int, m: Int) {
+        RecentTimes.add(String.format("%02d:%02d", h, m))
+        onPick(h, m, dur)
+    }
+    val recent = remember { RecentTimes.list() }
+
+    @Composable
+    fun Cell(text: String, sel: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+        Box(modifier.height(32.dp).clip(RoundedCornerShape(6.dp))
+            .background(if (sel) AppColors.primaryLight else AppColors.surface)
+            .border(1.dp, if (sel) AppColors.primary else AppColors.border, RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick),
+            contentAlignment = Alignment.Center) {
+            Text(text, style = AppType.caption, maxLines = 1, softWrap = false,
+                color = if (sel) AppColors.primary else AppColors.textPrimary,
+                fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal)
+        }
+    }
+    @Composable
+    fun Caption(t: String, modifier: Modifier = Modifier) =
+        Text(t, style = AppType.label, color = AppColors.textHint, modifier = modifier.padding(top = 10.dp, bottom = 4.dp))
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title, style = AppType.title) },
+        text = {
+            Column(Modifier.width(300.dp)) {
+                // 무엇의 시간인지 (창이 뒤 화면을 가리므로)
+                if (!info.isNullOrBlank()) {
+                    Text(info, style = AppType.caption, color = AppColors.textSecondary, maxLines = 2,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp))
+                            .background(AppColors.surface).padding(horizontal = 10.dp, vertical = 6.dp))
+                }
+                if (recent.isNotEmpty()) {
+                    Caption("최근")
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        recent.forEach { v ->
+                            val h = v.substring(0, 2).toInt(); val m = v.substring(3, 5).toInt()
+                            Cell(timeLabel(h, m), false, Modifier.weight(1f)) { finish(h, m) }
                         }
-                        Text(":", style = AppType.body, fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 6.dp).align(Alignment.CenterVertically))
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text("분", style = AppType.label)
-                            Spacer(Modifier.height(2.dp))
-                            NumberScrollerSmall(value = minute, range = 0..59,
-                                display = { m -> String.format("%02d", m) },
-                                onValueChange = { minute = it })
+                        repeat(3 - recent.size) { Spacer(Modifier.weight(1f)) }
+                    }
+                }
+                Row(Modifier.fillMaxWidth()) {
+                    Caption("입력", Modifier.weight(1f))
+                    if (withDuration) Caption("종료까지")
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Cell("오전", isAm, Modifier.width(52.dp)) { isAm = true }
+                    Spacer(Modifier.width(6.dp))
+                    Cell("오후", !isAm, Modifier.width(52.dp)) { isAm = false }
+                    if (withDuration) {
+                        Spacer(Modifier.weight(1f))
+                        listOf(30 to "30분", 60 to "1시간", 180 to "3시간").forEachIndexed { i, (m, t) ->
+                            if (i > 0) Spacer(Modifier.width(4.dp))
+                            Cell(t, dur == m, Modifier.width(48.dp)) { dur = m }
                         }
                     }
-                    Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
-                        TextButton(onClick = { showPicker = false },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
-                            Text("취소", style = AppType.caption) }
-                        Spacer(Modifier.width(4.dp))
-                        Button(onClick = { onValueChange(String.format("%02d:%02d", hour, minute)); showPicker = false },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) {
-                            Text("확인", style = AppType.caption) }
+                }
+                Caption("시")
+                (0 until 2).forEach { r ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(bottom = 4.dp)) {
+                        (1..6).forEach { c ->
+                            val h = r * 6 + c
+                            Cell("$h", h == h12, Modifier.weight(1f)) { h12 = h }
+                        }
+                    }
+                }
+                Caption("분")
+                (0 until 2).forEach { r ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(bottom = 4.dp)) {
+                        (0 until 6).forEach { c ->
+                            val m = (r * 6 + c) * 5
+                            Cell(String.format(":%02d", m), m == min, Modifier.weight(1f)) { min = m; finish(h24(), m) }
+                        }
                     }
                 }
             }
+        },
+        confirmButton = { Button(onClick = { finish(h24(), min) }) { Text("확인", style = AppType.caption) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("취소", style = AppType.caption) } }
+    )
+}
+
+/** 시간 선택 창 안내: "제목" + "마감 12/17(수)" / "시작 12/15(월) ~ 마감 12/17(수)" (일정은 "시작 ~ 종료") */
+fun timeInfo(title: String?, start: String?, due: String?, isEvent: Boolean = false): String {
+    val dow = arrayOf("월", "화", "수", "목", "금", "토", "일")
+    fun f(d: String?) = d?.takeIf { it.isNotBlank() }?.let { runCatching {
+        val x = LocalDate.parse(it); "${x.monthValue}.${x.dayOfMonth}(${dow[x.dayOfWeek.value - 1]})"
+    }.getOrNull() }
+    val t = title?.trim().takeUnless { it.isNullOrEmpty() } ?: "(제목 없음)"
+    val s = f(start); val e = f(due)
+    val line = when {
+        isEvent && s != null -> if (e != null && e != s) "시작 $s ~ 종료 $e" else "일정 $s"
+        s != null && e != null && s != e -> "시작 $s ~ 마감 $e"
+        e != null -> "마감 $e"
+        else -> null
+    }
+    return listOfNotNull(t, line).joinToString("\n")
+}
+
+/** "오전 9:30" 형식 */
+fun timeLabel(h: Int, m: Int): String {
+    val h12 = if (h % 12 == 0) 12 else h % 12
+    return (if (h < 12) "오전 " else "오후 ") + "$h12:" + String.format("%02d", m)
+}
+
+/**
+ * 시간 직접 입력 해석 → (시 0~23, 분). 못 읽으면 null
+ *  930 → 9:30 · 1430 → 14:30 · 9 → 9:00 · 9:5 → 9:50 · 2p / 2pm / 오후2 → 14:00 · 오전 12 → 0:00 · 2시반 → 14:30
+ *  오전/오후 표시가 없으면 1~6시는 오후, 7~11시는 오전으로 봄 (12는 정오)
+ */
+fun parseTimeInput(raw: String): Pair<Int, Int>? {
+    var s = raw.trim().lowercase().replace(" ", "")
+    if (s.isEmpty()) return null
+    var ap: Boolean? = null   // true = 오후
+    when {
+        s.startsWith("오후") -> { ap = true; s = s.removePrefix("오후") }
+        s.startsWith("오전") -> { ap = false; s = s.removePrefix("오전") }
+    }
+    when {
+        s.endsWith("pm") -> { ap = true; s = s.dropLast(2) }
+        s.endsWith("am") -> { ap = false; s = s.dropLast(2) }
+        s.endsWith("p") -> { ap = true; s = s.dropLast(1) }
+        s.endsWith("a") -> { ap = false; s = s.dropLast(1) }
+    }
+    s = s.replace("시반", ":30").replace("시", ":").replace("분", "").replace(".", ":").trimEnd(':')
+    val h: Int; val m: Int
+    if (s.contains(":")) {
+        val (a, b) = s.split(":", limit = 2)
+        h = a.toIntOrNull() ?: return null
+        m = when (b.length) { 0 -> 0; 1 -> (b.toIntOrNull() ?: return null) * 10; else -> b.take(2).toIntOrNull() ?: return null }
+    } else {
+        if (s.isEmpty() || !s.all { it.isDigit() }) return null
+        when (s.length) {
+            1, 2 -> { h = s.toInt(); m = 0 }
+            3 -> { h = s.substring(0, 1).toInt(); m = s.substring(1).toInt() }
+            4 -> { h = s.substring(0, 2).toInt(); m = s.substring(2).toInt() }
+            else -> return null
         }
+    }
+    if (m !in 0..59 || h !in 0..23) return null
+    val h24 = when {
+        h >= 13 || h == 0 -> h
+        ap == true -> if (h == 12) 12 else h + 12
+        ap == false -> if (h == 12) 0 else h
+        h in 1..6 -> h + 12
+        else -> h
+    }
+    return h24 to m
+}
+
+/** 최근 쓴 시간 3개 (최신순) — 시간 선택기 칩 */
+object RecentTimes {
+    private val prefs = java.util.prefs.Preferences.userRoot().node("com/done/todomgr/ui")
+    fun list(): List<String> = prefs.get("recent_times", "").split(",")
+        .filter { it.matches(Regex("\\d{2}:\\d{2}")) }.take(3)
+    fun add(v: String) {
+        prefs.put("recent_times", (listOf(v) + list().filter { it != v }).take(3).joinToString(","))
+        runCatching { prefs.flush() }
     }
 }
 
 @Composable
-fun NumberScrollerSmall(value: Int, range: IntRange, display: (Int) -> String, onValueChange: (Int) -> Unit) {
+fun NumberScrollerSmall(value: Int, range: IntRange, display: (Int) -> String, onValueChange: (Int) -> Unit, step: Int = 1) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         IconButton(onClick = {
             // 위 = 증가, 끝에서 순환
-            onValueChange(if (value < range.last) value + 1 else range.first)
+            onValueChange(if (value + step <= range.last) value + step else range.first)
         }, modifier = Modifier.size(22.dp)) {
             Icon(Icons.Default.KeyboardArrowUp, null, modifier = Modifier.size(16.dp))
         }
@@ -263,7 +419,7 @@ fun NumberScrollerSmall(value: Int, range: IntRange, display: (Int) -> String, o
             modifier = Modifier.width(52.dp).wrapContentWidth(Alignment.CenterHorizontally))
         IconButton(onClick = {
             // 아래 = 감소, 끝에서 순환
-            onValueChange(if (value > range.first) value - 1 else range.last)
+            onValueChange(if (value - step >= range.first) value - step else (range.last - (range.last - range.first) % step))
         }, modifier = Modifier.size(22.dp)) {
             Icon(Icons.Default.KeyboardArrowDown, null, modifier = Modifier.size(16.dp))
         }
@@ -391,7 +547,7 @@ fun TaskDialog(task: TaskModel?, categories: List<String>,
                     if (!hasRepeat) {
                         TimePickerField(dueTime, { dueTime = it },
                             modifier = Modifier.weight(1f),
-                            onPickerOpen = { scope.launch { kotlinx.coroutines.delay(100); scrollState.animateScrollTo(Int.MAX_VALUE) } })
+                            info = timeInfo(title, startDate, dueDate), dialogTitle = "마감시간 선택")
                     }
                 }
 
@@ -876,5 +1032,22 @@ fun ChecklistDialog(checklist: ChecklistModel?, categories: List<String>,
           )
         }
       }
+    }
+}
+
+/** 할일·체크리스트 패널: "구글 캘린더에 표시" 스위치 (☐ 제목으로 올리고, 완료하면 ☑ 로 남김) */
+@Composable
+fun GcalShowRow(checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()
+        .clip(RoundedCornerShape(6.dp)).clickable { onChange(!checked) }.padding(vertical = 2.dp)) {
+        Icon(Icons.Default.DateRange, null, modifier = Modifier.size(14.dp), tint = AppColors.textSecondary)
+        Spacer(Modifier.width(6.dp))
+        Column(Modifier.weight(1f)) {
+            Text("구글 캘린더에 표시", style = AppType.caption, color = AppColors.textPrimary)
+            Text("☐ 제목으로 올리고, 완료하면 ☑ 로 남겨요", style = AppType.label, color = AppColors.textHint)
+        }
+        Switch(checked = checked, onCheckedChange = onChange,
+            modifier = Modifier.graphicsLayer(scaleX = 0.7f, scaleY = 0.7f),
+            colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = AppColors.primary))
     }
 }

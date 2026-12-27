@@ -49,7 +49,7 @@ fun CalendarScreen(vm: HomeViewModel, onDateSelected: (String) -> Unit) {
         }
         // D-Day도 해당 날짜 카운트에 포함
         ddays.forEach { d ->
-            runCatching { LocalDate.parse(d.dday, fmt) }.getOrNull()
+            runCatching { LocalDate.parse(if (d.isEvent) d.dispStart else d.dday, fmt) }.getOrNull()
                 ?.let { map[it] = (map[it] ?: 0) + 1 }
         }
         map
@@ -82,7 +82,7 @@ fun CalendarScreen(vm: HomeViewModel, onDateSelected: (String) -> Unit) {
                 .background(AppColors.primaryLight, RoundedCornerShape(6.dp))
                 .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                Text("${selectedDate.monthValue}월 ${selectedDate.dayOfMonth}일 필터 중",
+                Text("${selectedDate.monthValue}월 ${selectedDate.dayOfMonth}일(${com.done.app.util.DateUtil.koDow(selectedDate)}) 필터 중",
                     style = AppType.caption, color = AppColors.primary, modifier = Modifier.weight(1f))
                 TextButton(onClick = { vm.clearFilterDate() },
                     contentPadding = PaddingValues(horizontal = 6.dp)) {
@@ -137,7 +137,7 @@ fun CalendarScreen(vm: HomeViewModel, onDateSelected: (String) -> Unit) {
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 modifier = Modifier.fillMaxWidth()
                                     .background(bgColor, RoundedCornerShape(6.dp))
-                                    .then(if (hasItems) Modifier.clickable {
+                                    .clickable(enabled = hasItems) {
                                         val dateStr = date.format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
                                         if (isSelected) vm.clearFilterDate()
                                         else {
@@ -149,7 +149,7 @@ fun CalendarScreen(vm: HomeViewModel, onDateSelected: (String) -> Unit) {
                                             vm.setFilterDate(dateStr)
                                             onDateSelected(dateStr)
                                         }
-                                    } else Modifier)
+                                    }
                                     .padding(vertical = 4.dp)
                             ) {
                                 Text(date.dayOfMonth.toString(), style = AppType.body, color = dayColor,

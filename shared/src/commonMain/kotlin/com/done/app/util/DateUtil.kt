@@ -10,7 +10,7 @@ import java.time.temporal.TemporalAdjusters
 
 object DateUtil {
     private val dateFmt  = DateTimeFormatter.ofPattern("yyyy-MM-dd")
-    private val shortFmt = DateTimeFormatter.ofPattern("yy.MM.dd")
+    private val shortFmt = DateTimeFormatter.ofPattern("yy.MM.dd(E)", java.util.Locale.KOREAN)
 
     fun today(): String = LocalDate.now().format(dateFmt)
 
@@ -28,11 +28,8 @@ object DateUtil {
             d < today  -> "지남"
             d == today -> "오늘"
             diff == 1  -> "내일"
-            diff in 2..6 -> {
-                val KO_DOW = arrayOf("월요일","화요일","수요일","목요일","금요일","토요일","일요일")
-                KO_DOW[d.dayOfWeek.value - 1]  // MONDAY=1 ~ SUNDAY=7
-            }
-            else -> "${d.monthValue}/${d.dayOfMonth}"
+            diff in 2..6 -> koDow(d)                                   // "토"
+            else -> "${d.monthValue}.${d.dayOfMonth}(${koDow(d)})"     // "12.31(수)"
         }
         return if (!timeStr.isNullOrBlank()) {
             val parts = timeStr.split(":")
@@ -40,7 +37,7 @@ object DateUtil {
             val m = parts.getOrNull(1)?.toIntOrNull() ?: 0
             val ampm = if (h < 12) "오전" else "오후"
             val h12 = if (h == 0) 12 else if (h > 12) h - 12 else h
-            "$base $ampm$h12:${m.toString().padStart(2, '0')}"
+            "$base $ampm $h12:${m.toString().padStart(2, '0')}"       // 데스크탑은 오전/오후: "오늘 오후 2:00"
         } else base
     }
 
@@ -54,6 +51,10 @@ object DateUtil {
             LocalDateTime.of(d, LocalTime.of(h, m)).isBefore(LocalDateTime.now())
         } else d.isBefore(LocalDate.now())
     }
+
+    /** 한글 요일 한 글자 (월~일). 런타임에 로케일 데이터가 없어도 항상 한국어로 나오도록 직접 매핑 */
+    fun koDow(d: LocalDate): String = "월화수목금토일"[d.dayOfWeek.value - 1].toString()
+
 
     fun isToday(s: String?) = s != null && s == today()
 

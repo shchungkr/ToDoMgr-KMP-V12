@@ -22,11 +22,21 @@ class DesktopCategoryRepository(private val db: AppDatabase) : CategoryRepositor
             .map { com.done.app.model.CategoryModel(it.name, it.createdAt) }
     }
 
-    override suspend fun insert(name: String) = withContext(Dispatchers.IO) {
-        db.categoryQueries.insert(name.take(6), System.currentTimeMillis())
+    companion object {
+        /** 카테고리 삭제 기록용 id: 이름으로 만든 음수 값 (할일 등 다른 항목 id 와 겹치지 않음, 안드로이드와 같은 계산) */
+        fun catKey(name: String): Long = -1L - (name.trim().hashCode().toLong() and 0xffffffffL)
     }
 
+    /** 추가 — 예전에 지운 같은 이름이면 삭제 기록도 지움 (다시 만든 것이 동기화로 지워지지 않도록) */
+    override suspend fun insert(name: String) = withContext(Dispatchers.IO) {
+        val n = name.take(6)
+        db.categoryQueries.insert(n, System.currentTimeMillis())
+        db.deletedLogQueries.deleteLog(catKey(n))
+    }
+
+    /** 삭제 — 삭제 기록을 남겨 다른 기기에서도 지워지고, 동기화로 되살아나지 않게 함 (7일 보관) */
     override suspend fun delete(name: String) = withContext(Dispatchers.IO) {
         db.categoryQueries.delete(name)
+        db.deletedLogQueries.insertLog(catKey(name), "category", System.currentTimeMillis())
     }
 }
